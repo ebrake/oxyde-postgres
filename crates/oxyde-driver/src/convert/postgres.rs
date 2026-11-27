@@ -3,6 +3,7 @@
 //! Decodes PostgreSQL cells using the column spec or runtime type.
 
 use std::borrow::Cow;
+use std::fmt::{Display, LowerExp};
 
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -81,59 +82,160 @@ impl CellEncoder for PgEncoder {
         }) {
             return decode_aggregate_numeric(row, idx, encoding);
         }
-        let cell = col
+        let Some(spec) = col
             .spec
             .as_ref()
-            .and_then(|spec| decode_by_spec(row, idx, spec))
-            .unwrap_or_else(|| decode_by_db_type(row, idx, &col.db_type));
-        (cell, None)
+            .filter(|spec| !matches!(spec, ColumnTypeSpec::Unknown))
+        else {
+            return (decode_by_db_type(row, idx, &col.db_type), None);
+        };
+        if let Some(cell) = decode_by_spec(row, idx, spec) {
+            return (cell, None);
+        }
+
+        // PostgreSQL can widen a UNION column beyond the first arm's spec.
+        let cell = decode_by_db_type(row, idx, &col.db_type);
+        if col.result_encoding == Some(ResultEncoding::Wire) {
+            (widened_wire_cell(cell, &col.db_type), None)
+        } else {
+            (cell, pg_result_kind(None, &col.db_type))
+        }
     }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "FLOAT4 is decoded from f32"
+)]
+fn widened_wire_cell(cell: Cell, db_type: &str) -> Cell {
+    match cell {
+        Cell::Int(value) => Cell::Str(value.to_string()),
+        Cell::UInt(value) => Cell::Str(value.to_string()),
+        Cell::Float(value) if db_type == "FLOAT4" => {
+            // Runtime FLOAT4 decoding promotes an f32 losslessly to f64.
+            Cell::Str(pg_float4_text(value as f32))
+        }
+        Cell::Float(value) => Cell::Str(pg_float8_text(value)),
+        Cell::Array(mut values) => {
+            *values = ArrayValues::Str(match *values {
+                ArrayValues::I16(items) => map_array(items, |value| value.to_string()),
+                ArrayValues::I32(items) => map_array(items, |value| value.to_string()),
+                ArrayValues::I64(items) => map_array(items, |value| value.to_string()),
+                ArrayValues::U32(items) => map_array(items, |value| value.to_string()),
+                ArrayValues::U64(items) => map_array(items, |value| value.to_string()),
+                ArrayValues::F32(items) => map_array(items, pg_float4_text),
+                ArrayValues::F64(items) => map_array(items, pg_float8_text),
+                _ => return Cell::Array(values),
+            });
+            Cell::Array(values)
+        }
+        cell => cell,
+    }
+}
+
+fn pg_float4_text(value: f32) -> String {
+    pg_float_text(value, [value.next_down(), value.next_up()], 6)
+}
+
+fn pg_float8_text(value: f64) -> String {
+    pg_float_text(value, [value.next_down(), value.next_up()], 15)
+}
+
+/// Format shortest round-trip digits the way PostgreSQL does by default.
+fn pg_float_text<T>(value: T, adjacent: [T; 2], scientific_from: i32) -> String
+where
+    T: Copy + Display + LowerExp + Into<f64>,
+{
+    let shortest = format!("{value:e}");
+    let Some((mantissa, exponent)) = shortest.split_once('e') else {
+        return match shortest.as_str() {
+            "inf" => "Infinity".into(),
+            "-inf" => "-Infinity".into(),
+            _ => shortest,
+        };
+    };
+    let mut digits = mantissa
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len());
+    let exponent: i32 = exponent.parse().expect("LowerExp emits a decimal exponent");
+    let mut scale = exponent - i32::try_from(digits).expect("a float has at most 17 digits");
+    // An exact binary midpoint has an odd significand of at most 54 bits.
+    // A decimal scale outside this range needs too many factors of five.
+    // Rust's explicit precision rounds ties to even, as PostgreSQL does.
+    let mut scientific = format!("{value:.digits$e}");
+    while (-24..=23).contains(&scale)
+        && is_float_midpoint(&scientific, value.into(), adjacent.map(Into::into))
+    {
+        // PostgreSQL excludes ties between adjacent floats from its output.
+        digits += 1;
+        scale -= 1;
+        scientific = format!("{value:.digits$e}");
+    }
+    let (mantissa, exponent) = scientific.split_once('e').expect("a finite LowerExp value");
+    let exponent: i32 = exponent.parse().expect("LowerExp emits a decimal exponent");
+    if (-4..scientific_from).contains(&exponent) {
+        let places = i32::try_from(digits).expect("a float has at most 17 digits") - exponent;
+        let places = usize::try_from(places).unwrap_or(0);
+        format!("{value:.places$}")
+    } else {
+        format!("{mantissa}e{exponent:+03}")
+    }
+}
+
+fn is_float_midpoint(decimal: &str, value: f64, adjacent: [f64; 2]) -> bool {
+    let twice_candidate = decimal.parse::<BigDecimal>().expect("a finite decimal") * 2u8;
+    let exact = BigDecimal::try_from(value).expect("a finite float");
+    adjacent
+        .into_iter()
+        .filter_map(|neighbor| BigDecimal::try_from(neighbor).ok())
+        .any(|neighbor| &exact + neighbor == twice_candidate)
 }
 
 #[inline]
 fn decode_by_spec(row: &PgRow, idx: usize, spec: &ColumnTypeSpec) -> Option<Cell> {
-    Some(match spec {
+    match spec {
         ColumnTypeSpec::BigInteger => decode_pg_int(row, idx),
-        ColumnTypeSpec::Text | ColumnTypeSpec::String { .. } => fallback_str(row, idx),
-        ColumnTypeSpec::Enum { .. } => {
-            try_cell(row, idx, |v: PgEnumText| Cell::Str(v.0)).unwrap_or(Cell::Null)
-        }
-        ColumnTypeSpec::Double => decode_or_text(row, idx, Cell::Float),
-        ColumnTypeSpec::Boolean => decode_or_text(row, idx, Cell::Bool),
-        ColumnTypeSpec::Blob => decode_or_text(row, idx, Cell::Bytes),
+        ColumnTypeSpec::Text | ColumnTypeSpec::String { .. } => decode_spec(row, idx, Cell::Str),
+        ColumnTypeSpec::Enum { .. } => decode_spec(row, idx, |v: PgEnumText| Cell::Str(v.0)),
+        ColumnTypeSpec::Double => decode_spec(row, idx, Cell::Float),
+        ColumnTypeSpec::Boolean => decode_spec(row, idx, Cell::Bool),
+        ColumnTypeSpec::Blob => decode_spec(row, idx, Cell::Bytes),
         ColumnTypeSpec::DateTime if row.columns()[idx].type_info().name() != "TIMESTAMPTZ" => {
-            decode_or_text::<PgTemporal<NaiveDateTime>>(row, idx, Cell::from)
+            decode_spec::<PgTemporal<NaiveDateTime>>(row, idx, Cell::from)
         }
         ColumnTypeSpec::DateTime | ColumnTypeSpec::DateTimeUtc => {
-            decode_or_text::<PgTemporal<DateTime<Utc>>>(row, idx, Cell::from)
+            decode_spec::<PgTemporal<DateTime<Utc>>>(row, idx, Cell::from)
         }
-        ColumnTypeSpec::Date => decode_or_text::<PgTemporal<NaiveDate>>(row, idx, Cell::from),
+        ColumnTypeSpec::Date => decode_spec::<PgTemporal<NaiveDate>>(row, idx, Cell::from),
         ColumnTypeSpec::Time => {
             decode_pg_time(row, idx, row.columns()[idx].type_info().name() == "TIMETZ")
         }
-        ColumnTypeSpec::Uuid => decode_or_text(row, idx, Cell::Uuid),
-        ColumnTypeSpec::Decimal { .. } => decode_or_text(row, idx, |value| numeric_cell(&value)),
-        ColumnTypeSpec::Timedelta => try_cell(row, idx, Cell::Duration).unwrap_or(Cell::Null),
-        ColumnTypeSpec::Json | ColumnTypeSpec::JsonBinary => decode_or_text(row, idx, Cell::Json),
+        ColumnTypeSpec::Uuid => decode_spec(row, idx, Cell::Uuid),
+        ColumnTypeSpec::Decimal { .. } => decode_spec(row, idx, |value| numeric_cell(&value)),
+        ColumnTypeSpec::Timedelta => decode_spec(row, idx, Cell::Duration),
+        ColumnTypeSpec::Json | ColumnTypeSpec::JsonBinary => decode_spec(row, idx, Cell::Json),
         ColumnTypeSpec::Array { item } => decode_pg_array(row, idx, item),
-        ColumnTypeSpec::Unknown => return None,
-    })
+        ColumnTypeSpec::Unknown => None,
+    }
 }
 
 fn decode_by_db_type(row: &PgRow, idx: usize, db_type: &str) -> Cell {
     // oid8's display name depends on search_path; dispatch it by catalog OID.
     match row.columns()[idx].type_info().oid() {
-        Some(OID8) => return decode_pg_int(row, idx),
-        Some(OID8_ARRAY) => return decode_pg_array(row, idx, &ColumnTypeSpec::BigInteger),
+        Some(OID8) => return decode_pg_int(row, idx).unwrap_or_else(|| fallback_str(row, idx)),
+        Some(OID8_ARRAY) => {
+            return decode_pg_array(row, idx, &ColumnTypeSpec::BigInteger).unwrap_or(Cell::Null);
+        }
         _ => {}
     }
     if let Some(item) = pg_array_item(db_type) {
-        return decode_pg_array(row, idx, &item);
+        return decode_pg_array(row, idx, &item).unwrap_or(Cell::Null);
     }
     match db_type {
         "BOOL" | "BOOLEAN" => decode_or_text(row, idx, Cell::Bool),
-        "OID" => decode_pg_int(row, idx),
-        name if name.contains("INT") => decode_pg_int(row, idx),
+        name if name == "OID" || name.contains("INT") => {
+            decode_pg_int(row, idx).unwrap_or_else(|| fallback_str(row, idx))
+        }
         "FLOAT4" => decode_or_text(row, idx, |v: f32| Cell::Float(f64::from(v))),
         name if name.contains("FLOAT") || name.contains("DOUBLE") || name.contains("REAL") => {
             decode_or_text(row, idx, Cell::Float)
@@ -144,7 +246,9 @@ fn decode_by_db_type(row: &PgRow, idx: usize, db_type: &str) -> Cell {
         "TIMESTAMPTZ" => decode_or_text::<PgTemporal<DateTime<Utc>>>(row, idx, Cell::from),
         "TIMESTAMP" => decode_or_text::<PgTemporal<NaiveDateTime>>(row, idx, Cell::from),
         "DATE" => decode_or_text::<PgTemporal<NaiveDate>>(row, idx, Cell::from),
-        "TIME" | "TIMETZ" => decode_pg_time(row, idx, db_type == "TIMETZ"),
+        "TIME" | "TIMETZ" => {
+            decode_pg_time(row, idx, db_type == "TIMETZ").unwrap_or_else(|| fallback_str(row, idx))
+        }
         "BYTEA" => decode_or_text(row, idx, Cell::Bytes),
         _ => fallback_str(row, idx),
     }
@@ -212,11 +316,11 @@ fn pg_array_kind(item: &ColumnTypeSpec, db_type: &str) -> Option<&'static str> {
     }
 }
 
-fn decode_pg_time(row: &PgRow, idx: usize, with_offset: bool) -> Cell {
+fn decode_pg_time(row: &PgRow, idx: usize, with_offset: bool) -> Option<Cell> {
     if with_offset {
-        decode_or_text::<PgTemporal<PgChronoTimeTz>>(row, idx, Cell::from)
+        decode_spec::<PgTemporal<PgChronoTimeTz>>(row, idx, Cell::from)
     } else {
-        decode_or_text::<PgTemporal<NaiveTime>>(row, idx, Cell::from)
+        decode_spec::<PgTemporal<NaiveTime>>(row, idx, Cell::from)
     }
 }
 
@@ -260,17 +364,16 @@ fn decode_aggregate_numeric(
     (cell, None)
 }
 
-fn decode_pg_int(row: &PgRow, idx: usize) -> Cell {
+fn decode_pg_int(row: &PgRow, idx: usize) -> Option<Cell> {
     match row.columns()[idx].type_info().oid() {
-        Some(OID) => decode_or_text(row, idx, |oid: Oid| Cell::UInt(u64::from(oid.0))),
-        Some(OID8) => decode_or_text(row, idx, |oid: PgOid8| Cell::UInt(oid.0)),
-        Some(INT2) => decode_or_text(row, idx, |v: i16| Cell::Int(i64::from(v))),
-        Some(INT4) => decode_or_text(row, idx, |v: i32| Cell::Int(i64::from(v))),
-        Some(INT8) => decode_or_text(row, idx, Cell::Int),
-        _ => try_cell(row, idx, Cell::Int)
-            .or_else(|_| try_cell(row, idx, |v: i32| Cell::Int(i64::from(v))))
-            .or_else(|_| try_cell(row, idx, |v: i16| Cell::Int(i64::from(v))))
-            .unwrap_or_else(|_| fallback_str(row, idx)),
+        Some(OID) => decode_spec(row, idx, |oid: Oid| Cell::UInt(u64::from(oid.0))),
+        Some(OID8) => decode_spec(row, idx, |oid: PgOid8| Cell::UInt(oid.0)),
+        Some(INT2) => decode_spec(row, idx, |v: i16| Cell::Int(i64::from(v))),
+        Some(INT4) => decode_spec(row, idx, |v: i32| Cell::Int(i64::from(v))),
+        Some(INT8) => decode_spec(row, idx, Cell::Int),
+        _ => decode_spec(row, idx, Cell::Int)
+            .or_else(|| decode_spec(row, idx, |v: i32| Cell::Int(i64::from(v))))
+            .or_else(|| decode_spec(row, idx, |v: i16| Cell::Int(i64::from(v)))),
     }
 }
 
@@ -287,6 +390,21 @@ where
         .map(|value| value.map_or(Cell::Null, into_cell))
 }
 
+/// Return no cell when the spec's decoder cannot read the actual PostgreSQL type.
+#[inline]
+fn decode_spec<T>(row: &PgRow, idx: usize, into_cell: impl FnOnce(T) -> Cell) -> Option<Cell>
+where
+    T: Type<Postgres> + for<'r> Decode<'r, Postgres>,
+{
+    match try_cell(row, idx, into_cell) {
+        Ok(cell) => Some(cell),
+        Err(_) if <Option<T> as Type<Postgres>>::compatible(row.columns()[idx].type_info()) => {
+            Some(fallback_str(row, idx))
+        }
+        Err(_) => None,
+    }
+}
+
 #[inline]
 fn decode_or_text<T>(row: &PgRow, idx: usize, into_cell: impl FnOnce(T) -> Cell) -> Cell
 where
@@ -300,8 +418,8 @@ fn fallback_str(row: &PgRow, idx: usize) -> Cell {
 }
 
 /// Decode a PostgreSQL array, retaining NULL elements.
-fn decode_pg_array(row: &PgRow, idx: usize, item: &ColumnTypeSpec) -> Cell {
-    let typed = match item {
+fn decode_pg_array(row: &PgRow, idx: usize, item: &ColumnTypeSpec) -> Option<Cell> {
+    match item {
         ColumnTypeSpec::BigInteger => match row.columns()[idx].type_info().oid() {
             Some(OID_ARRAY) => typed_array(row, idx, |values| {
                 ArrayValues::U32(map_array(values, |v: Oid| v.0))
@@ -310,12 +428,12 @@ fn decode_pg_array(row: &PgRow, idx: usize, item: &ColumnTypeSpec) -> Cell {
                 ArrayValues::U64(map_array(values, |v: PgOid8| v.0))
             }),
             _ => typed_array(row, idx, ArrayValues::I64)
-                .or_else(|_| typed_array(row, idx, ArrayValues::I32))
-                .or_else(|_| typed_array(row, idx, ArrayValues::I16)),
+                .or_else(|| typed_array(row, idx, ArrayValues::I32))
+                .or_else(|| typed_array(row, idx, ArrayValues::I16)),
         },
         ColumnTypeSpec::Timedelta => typed_array(row, idx, ArrayValues::Duration),
         ColumnTypeSpec::Double => typed_array(row, idx, ArrayValues::F64)
-            .or_else(|_| typed_array(row, idx, ArrayValues::F32)),
+            .or_else(|| typed_array(row, idx, ArrayValues::F32)),
         ColumnTypeSpec::Boolean => typed_array(row, idx, ArrayValues::Bool),
         ColumnTypeSpec::Text | ColumnTypeSpec::String { .. } => {
             typed_array(row, idx, ArrayValues::Str)
@@ -341,22 +459,19 @@ fn decode_pg_array(row: &PgRow, idx: usize, item: &ColumnTypeSpec) -> Cell {
         }
         ColumnTypeSpec::Blob => typed_array(row, idx, ArrayValues::Bytes),
         // Unknown / nested element types use the JSON fallback.
-        ColumnTypeSpec::Unknown | ColumnTypeSpec::Array { .. } => {
-            return decode_or_text(row, idx, Cell::Json);
-        }
-    };
-    typed.unwrap_or(Cell::Null)
+        ColumnTypeSpec::Unknown | ColumnTypeSpec::Array { .. } => decode_spec(row, idx, Cell::Json),
+    }
 }
 
 fn typed_array<T>(
     row: &PgRow,
     idx: usize,
     into_values: impl FnOnce(Vec<Option<T>>) -> ArrayValues,
-) -> Result<Cell, sqlx::Error>
+) -> Option<Cell>
 where
     Vec<Option<T>>: Type<Postgres> + for<'r> Decode<'r, Postgres>,
 {
-    try_cell(row, idx, |values| {
+    decode_spec(row, idx, |values| {
         Cell::Array(Box::new(into_values(values)))
     })
 }
@@ -689,6 +804,178 @@ mod tests {
                 column.name
             );
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OXYDE_TEST_POSTGRES_URL"]
+    async fn postgres_widened_union_columns_keep_wire_encoding() {
+        use ColumnTypeSpec as Spec;
+
+        let url = std::env::var("OXYDE_TEST_POSTGRES_URL").unwrap();
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let rows = sqlx::query(
+            "SELECT DATE '2024-01-02' AS d, ARRAY[DATE '2024-01-02', NULL] AS dates
+             UNION ALL
+             SELECT TIMESTAMP '2024-01-03 04:05:06', ARRAY[TIMESTAMP '2024-01-03 04:05:06', NULL]
+             ORDER BY d",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let specs = HashMap::from([
+            ("d".into(), Spec::Date),
+            (
+                "dates".into(),
+                Spec::Array {
+                    item: Box::new(Spec::Date),
+                },
+            ),
+        ]);
+        assert_eq!(rows.len(), 2);
+        let mut columns = PgEncoder::extract_columns(&rows[0], Some(&specs));
+        for row in &rows {
+            assert_eq!(
+                PgEncoder::decode_cell(row, 0, &columns[0]).1,
+                Some("datetime")
+            );
+            assert_eq!(
+                PgEncoder::decode_cell(row, 1, &columns[1]).1,
+                Some("datetime[]")
+            );
+        }
+        for column in &mut columns {
+            column.result_encoding = Some(ResultEncoding::Wire);
+            assert_eq!(PgEncoder::result_kind(column), None);
+        }
+        for (row, expected) in rows
+            .iter()
+            .zip(["2024-01-02T00:00:00", "2024-01-03T04:05:06"])
+        {
+            let (cell, kind) = PgEncoder::decode_cell(row, 0, &columns[0]);
+            assert_eq!(kind, None);
+            assert!(matches!(cell, Cell::DateTime(_)), "{cell:?}");
+            let mut bytes = Vec::new();
+            write_cell(&mut bytes, &cell);
+            assert_eq!(
+                rmp_serde::from_slice::<Value>(&bytes).unwrap(),
+                Value::from(expected)
+            );
+
+            let (cell, kind) = PgEncoder::decode_cell(row, 1, &columns[1]);
+            assert_eq!(kind, None);
+            assert!(
+                matches!(&cell, Cell::Array(values) if matches!(values.as_ref(), ArrayValues::DateTime(_))),
+                "{cell:?}"
+            );
+            bytes.clear();
+            write_cell(&mut bytes, &cell);
+            assert_eq!(
+                rmp_serde::from_slice::<Value>(&bytes).unwrap(),
+                Value::Array(vec![Value::from(expected), Value::Nil])
+            );
+        }
+
+        let row = sqlx::query("SELECT 'infinity'::date AS d")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let column = &PgEncoder::extract_columns(&row, Some(&specs))[0];
+        let (cell, _) = PgEncoder::decode_cell(&row, 0, column);
+        assert!(matches!(cell, Cell::Str(text) if text == "infinity"));
+
+        let rows = sqlx::query(
+            "SELECT 1.23::numeric AS n, ARRAY[1.23::numeric, NULL] AS numbers
+             UNION ALL
+             SELECT 5::double precision, ARRAY[5::double precision, NULL]
+             ORDER BY n",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let specs = HashMap::from([
+            ("n".into(), DECIMAL),
+            (
+                "numbers".into(),
+                Spec::Array {
+                    item: Box::new(DECIMAL),
+                },
+            ),
+        ]);
+        let mut columns = PgEncoder::extract_columns(&rows[0], Some(&specs));
+        for column in &mut columns {
+            column.result_encoding = Some(ResultEncoding::Wire);
+        }
+        for (row, expected) in rows.iter().zip(["1.23", "5"]) {
+            let (cell, kind) = PgEncoder::decode_cell(row, 0, &columns[0]);
+            assert_eq!(kind, None);
+            assert!(matches!(cell, Cell::Str(text) if text == expected));
+            let (cell, kind) = PgEncoder::decode_cell(row, 1, &columns[1]);
+            assert_eq!(kind, None);
+            let Cell::Array(values) = cell else {
+                panic!("expected a numeric array, got {cell:?}");
+            };
+            assert!(
+                matches!(*values, ArrayValues::Str(items) if items == [Some(expected.into()), None])
+            );
+        }
+
+        let rows = sqlx::query(
+            "SELECT v, v::float8 AS wide, v::float4 AS narrow,
+                    v::float8::text AS wide_text, v::float4::text AS narrow_text
+             FROM unnest($1::text[]) AS v",
+        )
+        .bind([
+            "1.23",
+            "5",
+            "1e5",
+            "1e6",
+            "1e14",
+            "1e15",
+            "1e16",
+            "1e-4",
+            "1e-5",
+            "1.5e-05",
+            "-0",
+            "-51954192",
+            "3775872.25",
+            "69402292446872704",
+            "707110388079062.25",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+        ])
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let specs = HashMap::from([("wide".into(), DECIMAL), ("narrow".into(), DECIMAL)]);
+        let mut columns = PgEncoder::extract_columns(&rows[0], Some(&specs));
+        for column in &mut columns[1..3] {
+            column.result_encoding = Some(ResultEncoding::Wire);
+        }
+        for row in rows {
+            let input: &str = row.get(0);
+            for (idx, text_column) in [(1, "wide_text"), (2, "narrow_text")] {
+                let column = &columns[idx];
+                let expected: &str = row.get(text_column);
+                let (cell, kind) = PgEncoder::decode_cell(&row, idx, column);
+                assert_eq!(kind, None);
+                let Cell::Str(actual) = cell else {
+                    panic!("expected text for {input}, got {cell:?}");
+                };
+                assert_eq!(actual, expected, "{input} as {}", column.db_type);
+            }
+        }
+
+        let row = sqlx::query("SELECT 5::bigint AS n")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let specs = HashMap::from([("n".into(), Spec::BigInteger)]);
+        let mut columns = PgEncoder::extract_columns(&row, Some(&specs));
+        columns[0].result_encoding = Some(ResultEncoding::Wire);
+        let (cell, kind) = PgEncoder::decode_cell(&row, 0, &columns[0]);
+        assert_eq!(kind, None);
+        assert!(matches!(cell, Cell::Int(5)));
     }
 
     #[tokio::test]
