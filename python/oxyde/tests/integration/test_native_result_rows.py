@@ -11,7 +11,7 @@ import pytest_asyncio
 from pydantic import BeforeValidator, Json, field_validator
 from pydantic_core import core_schema
 
-from oxyde import Field, Max, Model, Sum, atomic
+from oxyde import Avg, Field, Max, Model, Sum, atomic
 from oxyde.core.ir import build_delete_ir
 from oxyde.core.types import TYPE_REGISTRY, TypeDescriptor
 from oxyde.db import AsyncTransaction
@@ -345,6 +345,8 @@ async def test_aggregate_aliases_keep_wire_text_for_json_model_fields(db):
             default=None, db_type="NUMERIC", db_column="stored_amount"
         )
         other_numeric: Decimal | None = None
+        quantity: int | None = None
+        total: Json[int] | None = Field(default=None, db_type="JSONB")
 
         class Meta:
             is_table = True
@@ -353,11 +355,13 @@ async def test_aggregate_aliases_keep_wire_text_for_json_model_fields(db):
     register_table(JsonAggregateResult, overwrite=True)
     await execute_raw(
         "CREATE TABLE native_result_json_aggregate "
-        "(amount numeric, stored_amount numeric, other_numeric numeric)",
+        "(amount numeric, stored_amount numeric, other_numeric numeric, "
+        "quantity bigint, total jsonb)",
         client=db,
     )
     await execute_raw(
-        "INSERT INTO native_result_json_aggregate VALUES (1.23, 4.56, 2), (3, 7, 8)",
+        "INSERT INTO native_result_json_aggregate VALUES "
+        "(1.23, 4.56, 2, 10, NULL), (3, 7, 8, 20, NULL)",
         client=db,
     )
     base = JsonAggregateResult.objects
@@ -365,6 +369,7 @@ async def test_aggregate_aliases_keep_wire_text_for_json_model_fields(db):
         ("amount", "amount", Sum("amount"), Decimal("4.23")),
         ("amount", "amount", Max("other_numeric"), Decimal("8")),
         ("stored_amount", "renamed", Sum("renamed"), Decimal("11.56")),
+        ("total", "total", Sum("quantity"), 30),
     ]
     for client in (db, BytesOnlyClient(db)):
         for alias, field, aggregate, expected in cases:
@@ -373,6 +378,64 @@ async def test_aggregate_aliases_keep_wire_text_for_json_model_fields(db):
             assert_typed_equal(getattr(model, field), expected)
             [row] = await query.values(alias).all(client=client)
             assert_typed_equal(row[alias], expected)
+
+
+@pytest.mark.asyncio
+async def test_integer_average_keeps_postgres_precision_for_decimal_model_fields(db):
+    class AverageResult(Model):
+        quantity: int | None = None
+        mean: Decimal | None = None
+
+        class Meta:
+            is_table = True
+            table_name = "native_result_integer_average"
+
+    register_table(AverageResult, overwrite=True)
+    await execute_raw(
+        "CREATE TABLE native_result_integer_average (quantity bigint, mean numeric)",
+        client=db,
+    )
+    await execute_raw(
+        "INSERT INTO native_result_integer_average (quantity) VALUES (0), (0), (1)",
+        client=db,
+    )
+    [expected] = await execute_raw(
+        "SELECT avg(quantity)::text AS mean FROM native_result_integer_average",
+        client=db,
+    )
+    query = AverageResult.objects.annotate(mean=Avg("quantity"))
+    for client in (db, BytesOnlyClient(db)):
+        [model] = await query.all(client=client)
+        assert_typed_equal(model.mean, Decimal(expected["mean"]))
+        [row] = await query.values("mean").all(client=client)
+        assert_typed_equal(row["mean"], float(expected["mean"]))
+
+
+@pytest.mark.asyncio
+async def test_duration_sum_uses_wire_microseconds_for_integer_model_fields(db):
+    class DurationSumResult(Model):
+        duration: timedelta | None = None
+        total: int | None = None
+
+        class Meta:
+            is_table = True
+            table_name = "native_result_duration_sum"
+
+    register_table(DurationSumResult, overwrite=True)
+    await execute_raw(
+        "CREATE TABLE native_result_duration_sum (duration bigint, total bigint)",
+        client=db,
+    )
+    await execute_raw(
+        "INSERT INTO native_result_duration_sum (duration) VALUES (500000), (1000000)",
+        client=db,
+    )
+    query = DurationSumResult.objects.annotate(total=Sum("duration"))
+    for client in (db, BytesOnlyClient(db)):
+        [model] = await query.all(client=client)
+        assert_typed_equal(model.total, 1_500_000)
+        [row] = await query.values("total").all(client=client)
+        assert_typed_equal(row["total"], timedelta(seconds=1.5))
 
 
 @pytest.mark.asyncio

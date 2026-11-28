@@ -14,9 +14,11 @@
   `RETURNING` retain their existing inputs.
 - Aggregate annotations on model reads, such as
   `annotate(total=Sum("price")).all()`, return native Python values such as
-  `Decimal`, `datetime`, and `timedelta`. When an alias populates a field
-  that requires wire text, such as a Pydantic `Json` field, model reads pass
-  the wire text to that field. `values()` still returns native values.
+  `Decimal`, `datetime`, and `timedelta`. When an alias populates a model
+  field, the field receives a native value only if its annotation accepts that
+  type. Otherwise it receives the wire text, as before, and that includes
+  Pydantic `Json` fields on any column type. Fields annotated `Decimal` receive
+  exact averages of integer columns. `values()` still returns native values.
 - UNION results preserve the first operand's wire-text columns, such as a
   `str` field stored in a UUID column, in model reads, `values()`, and
   `values_list()` even when later operands project differently typed fields

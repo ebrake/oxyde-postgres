@@ -7,7 +7,7 @@ use crate::convert::{
 };
 use crate::result_rows::ResultRows;
 use crate::types::{encode_insert_result, encode_mutation_result};
-use oxyde_codec::{AggregateOp, ColumnTypeSpec, QueryIR};
+use oxyde_codec::{AggregateOp, ColumnTypeSpec, DestinationKind, QueryIR};
 use oxyde_driver::{
     execute_insert_returning, execute_insert_returning_in_transaction, execute_mutation_returning,
     execute_mutation_returning_in_transaction, execute_query_cells,
@@ -176,6 +176,10 @@ fn decode_column_types(ir: &QueryIR) -> Option<Cow<'_, HashMap<String, ColumnTyp
 
 /// Result-only overrides keyed by the SQL output label.
 ///
+/// Aggregate aliases that populate model fields use native encodings when
+/// the field accepts the result type, including exact integer averages for
+/// Decimal fields. Other model destinations retain wire values.
+///
 /// In a UNION, wire requirements come from the first arm. Decoding and tags
 /// follow the returned PostgreSQL type, and widened wire columns emit text.
 /// Other overrides fall back to runtime typing when the branches disagree on
@@ -297,7 +301,6 @@ fn branch_result_encodings(ir: &QueryIR) -> HashMap<String, ResultEncoding> {
             .as_deref()
             .and_then(|field| resolve(field).lookup(ir.column_types.as_ref()));
         let encoding = match (&agg.op, spec) {
-            _ if is_text_label(alias) => Some(Encoding::Wire),
             (AggregateOp::Min | AggregateOp::Max, _) => agg
                 .field
                 .as_deref()
@@ -313,10 +316,66 @@ fn branch_result_encodings(ir: &QueryIR) -> HashMap<String, ResultEncoding> {
             }
             _ => None,
         };
+        let encoding = if is_text_label(alias) {
+            Some(Encoding::Wire)
+        } else if let Some(&destination) = ir
+            .destination_kinds
+            .as_ref()
+            .and_then(|kinds| kinds.get(alias))
+        {
+            reconcile_destination(&agg.op, spec, encoding, destination)
+        } else {
+            encoding
+        };
         let (label, encoding) = annotation_encoding(alias, encoding);
         set(label.into(), encoding);
     }
     encodings
+}
+
+fn reconcile_destination(
+    op: &AggregateOp,
+    spec: Option<&ColumnTypeSpec>,
+    encoding: Option<ResultEncoding>,
+    destination: DestinationKind,
+) -> Option<ResultEncoding> {
+    use ColumnTypeSpec as Spec;
+    use DestinationKind as Kind;
+    use ResultEncoding as Encoding;
+
+    if matches!(
+        (op, spec, destination),
+        (AggregateOp::Avg, Some(Spec::BigInteger), Kind::Decimal)
+    ) {
+        return Some(Encoding::Decimal);
+    }
+    let output = match (encoding, op) {
+        (Some(Encoding::DurationMicros), _) => Some(Kind::Timedelta),
+        (Some(Encoding::Decimal), _) => Some(Kind::Decimal),
+        // IntegerSum can fall back to Decimal, which has the same compatible destinations.
+        (Some(Encoding::IntegerSum), _) | (None, AggregateOp::Count) => Some(Kind::Int),
+        (Some(Encoding::Float), _) => Some(Kind::Float),
+        (None, AggregateOp::Min | AggregateOp::Max) => match spec {
+            Some(Spec::BigInteger | Spec::Timedelta) => Some(Kind::Int),
+            Some(Spec::Double) => Some(Kind::Float),
+            Some(Spec::Decimal { .. }) => Some(Kind::Decimal),
+            Some(Spec::DateTime | Spec::DateTimeUtc) => Some(Kind::DateTime),
+            Some(Spec::Date) => Some(Kind::Date),
+            Some(Spec::Time) => Some(Kind::Time),
+            Some(Spec::Uuid) => Some(Kind::Uuid),
+            _ => None,
+        },
+        _ => None,
+    };
+    let accepts = output.is_some_and(|output| {
+        let is_numeric = |kind| matches!(kind, Kind::Int | Kind::Float | Kind::Decimal);
+        output == destination || (is_numeric(output) && is_numeric(destination))
+    });
+    if accepts {
+        encoding
+    } else {
+        Some(Encoding::Wire)
+    }
 }
 
 fn annotation_encoding(
@@ -780,8 +839,8 @@ pub(crate) fn explain<'py>(
 mod tests {
     use super::{decode_column_types, relations_for, result_encodings, ResultEncoding};
     use oxyde_codec::{
-        Aggregate, AggregateOp, Annotation, ColumnTypeSpec, JoinColumn, JoinSpec, QueryIR,
-        ScalarExpr,
+        Aggregate, AggregateOp, Annotation, ColumnTypeSpec, DestinationKind, JoinColumn, JoinSpec,
+        QueryIR, ScalarExpr,
     };
     use std::collections::HashMap;
 
@@ -925,6 +984,76 @@ mod tests {
             alias: Some(alias.into()),
             distinct: None,
         }
+    }
+
+    #[test]
+    fn aggregate_result_encodings_follow_model_destination_kinds() {
+        use AggregateOp::{Avg, Count, Max, Sum};
+        use ColumnTypeSpec as Spec;
+        use DestinationKind as Kind;
+        use ResultEncoding as Encoding;
+
+        let cases = [
+            (
+                Avg,
+                Spec::BigInteger,
+                Some(Kind::Decimal),
+                Some(Encoding::Decimal),
+            ),
+            (
+                Avg,
+                Spec::BigInteger,
+                Some(Kind::Float),
+                Some(Encoding::Float),
+            ),
+            (Sum, Spec::Timedelta, Some(Kind::Int), Some(Encoding::Wire)),
+            (
+                Sum,
+                Spec::Timedelta,
+                Some(Kind::Timedelta),
+                Some(Encoding::DurationMicros),
+            ),
+            (
+                Sum,
+                Spec::Decimal {
+                    precision: None,
+                    scale: None,
+                },
+                Some(Kind::Int),
+                Some(Encoding::Decimal),
+            ),
+            (Max, Spec::Date, Some(Kind::DateTime), Some(Encoding::Wire)),
+            (Max, Spec::Date, Some(Kind::Date), None),
+            (Count, Spec::BigInteger, Some(Kind::Decimal), None),
+            (Avg, Spec::BigInteger, None, Some(Encoding::Float)),
+        ];
+        for (op, spec, destination, expected) in cases {
+            let ir = QueryIR {
+                result_kinds: Some(true),
+                column_types: Some(HashMap::from([("input".into(), spec)])),
+                aggregates: Some(vec![agg(op, "input", "result")]),
+                destination_kinds: destination.map(|kind| HashMap::from([("result".into(), kind)])),
+                ..Default::default()
+            };
+            assert_eq!(
+                result_encodings(&ir).get("result").copied(),
+                expected,
+                "{ir:?}"
+            );
+        }
+
+        let native = QueryIR {
+            result_kinds: Some(true),
+            column_types: Some(HashMap::from([("input".into(), Spec::BigInteger)])),
+            aggregates: Some(vec![agg(Avg, "input", "result")]),
+            destination_kinds: Some(HashMap::from([("result".into(), Kind::Decimal)])),
+            ..Default::default()
+        };
+        let mut union = native.clone();
+        union.union_query = Some(Box::new(native));
+        assert_eq!(result_encodings(&union)["result"], Encoding::Decimal);
+        union.text_labels = Some(["result".into()].into_iter().collect());
+        assert_eq!(result_encodings(&union)["result"], Encoding::Wire);
     }
 
     #[test]

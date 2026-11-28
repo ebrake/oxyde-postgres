@@ -7,7 +7,7 @@ from uuid import UUID
 
 import msgpack
 import pytest
-from pydantic import Json
+from pydantic import Json, condecimal
 
 from oxyde import Avg, Coalesce, F, Field, Greatest, Max, Min, Model, RawSQL, Sum
 from oxyde.models.registry import register_table
@@ -324,7 +324,7 @@ async def test_untagged_values_stay_raw_and_legacy_terminal_sum_converts(kinds_t
     assert await ResultRecord.objects.sum("duration", client=stub) == total
 
 
-def test_json_validated_numeric_fields_request_wire_text():
+def test_json_validated_model_fields_request_wire_text():
     class JsonRecord(Model):
         amount: Json[Decimal] = Field(db_type="NUMERIC(10,4)")
         optional_amount: Json[Decimal] | None = Field(db_type="NUMERIC(10,4)")
@@ -333,6 +333,8 @@ def test_json_validated_numeric_fields_request_wire_text():
         )
         amounts: list[Json[Decimal]] = Field(db_type="NUMERIC(10,4)[]")
         bare: Json = Field(db_type="NUMERIC(10,4)")
+        jsonb_integer: Json[int] = Field(db_type="JSONB")
+        big_integer: Json[int] = Field(db_type="BIGINT")
         native_amount: Decimal = Field(db_type="NUMERIC(10,4)")
 
         class Meta:
@@ -347,6 +349,8 @@ def test_json_validated_numeric_fields_request_wire_text():
         "annotated_amount",
         "amounts",
         "bare",
+        "jsonb_integer",
+        "big_integer",
     }
     assert not JsonRecord._db_meta.text_columns
 
@@ -377,6 +381,46 @@ async def test_only_model_reads_request_wire_text_for_aggregate_destinations(ali
     assert row[alias] == Decimal("1.25")
     assert stub.calls[0]["text_labels"] == [alias]
     assert "text_labels" not in stub.calls[1]
+
+
+class AggregateDestinationRecord(Model):
+    quantity: int
+    optional_decimal: Decimal | None = None
+    annotated_decimal: Annotated[Decimal, Field(gt=0)]
+    constrained_decimal: condecimal(max_digits=10)  # ty: ignore[invalid-type-form]
+    renamed: Decimal = Field(db_column="stored_decimal")
+    json_integer: Json[int] = Field(db_type="JSONB")
+    flag: bool
+
+    class Meta:
+        is_table = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("alias", "kind", "wire"),
+    [
+        ("optional_decimal", "decimal", False),
+        ("annotated_decimal", "decimal", False),
+        ("constrained_decimal", "decimal", False),
+        ("renamed", "decimal", False),
+        ("stored_decimal", "decimal", False),
+        ("json_integer", None, True),
+        ("flag", None, True),
+        ("other", None, False),
+    ],
+)
+async def test_only_model_reads_describe_aggregate_destinations(alias, kind, wire):
+    query = AggregateDestinationRecord.objects.annotate(**{alias: Avg("quantity")})
+    stub = StubExecuteClient([[[alias], []], [[alias], []]])
+    assert await query.all(client=stub) == []
+    assert await query.values(alias).all(client=stub) == []
+
+    model_ir, values_ir = stub.calls
+    assert model_ir.get("destination_kinds") == ({alias: kind} if kind else None)
+    assert model_ir.get("text_labels") == ([alias] if wire else None)
+    assert "destination_kinds" not in values_ir
+    assert "text_labels" not in values_ir
 
 
 @pytest.mark.asyncio
