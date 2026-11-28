@@ -144,6 +144,17 @@ _NATIVE_MODEL_TYPES: dict[str, tuple[type, ...]] = {
     "timedelta": (timedelta,),
 }
 
+_AGGREGATE_DESTINATION_KINDS: dict[type, str] = {
+    int: "int",
+    float: "float",
+    Decimal: "decimal",
+    timedelta: "timedelta",
+    datetime: "date_time",
+    date: "date",
+    time: "time",
+    UUID: "uuid",
+}
+
 
 def _pk_is_set(value: Any) -> bool:
     return value is not None and value is not PydanticUndefined
@@ -635,14 +646,15 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
             if is_array and spec is not None:
                 kind = spec["item"]["kind"]
             native_types = _NATIVE_MODEL_TYPES.get(kind)
-            if kind == "unknown" or (
-                native_types is not None
-                and (
-                    is_array != is_list
-                    or not any(python_type is native for native in native_types)
-                    or (
-                        (field_info := model_fields.get(field_name)) is not None
-                        and _requires_json_text(field_info)
+            field_info = model_fields.get(field_name)
+            if (
+                kind == "unknown"
+                or (field_info is not None and _requires_json_text(field_info))
+                or (
+                    native_types is not None
+                    and (
+                        is_array != is_list
+                        or not any(python_type is native for native in native_types)
                     )
                 )
             ):

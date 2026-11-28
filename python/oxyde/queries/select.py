@@ -690,20 +690,33 @@ class Query(
         ]
         output_labels = self._grouped_labels(join_specs)[0] if grouped else None
         descriptors = list(join_specs.values())
-        text_labels = None
+        text_labels: list[str] = []
+        destination_kinds: dict[str, str] = {}
         if for_models and result_kinds and aggregate_annotations:
+            from oxyde.models.base import _AGGREGATE_DESTINATION_KINDS
+
             metadata = self.model_class._db_meta
-            text_labels = [
-                alias
-                for alias in aggregate_annotations
-                if (
-                    destination := metadata.field_metadata.get(
-                        metadata.reverse_column_map.get(alias, alias)
-                    )
+            for alias in aggregate_annotations:
+                destination = metadata.field_metadata.get(
+                    metadata.reverse_column_map.get(alias, alias)
                 )
-                is not None
-                and destination.db_column in metadata.model_wire_columns
-            ]
+                if destination is None:
+                    continue
+                if destination.db_column in metadata.model_wire_columns:
+                    text_labels.append(alias)
+                    continue
+                kind = next(
+                    (
+                        kind
+                        for annotation, kind in _AGGREGATE_DESTINATION_KINDS.items()
+                        if destination.python_type is annotation
+                    ),
+                    None,
+                )
+                if kind is None:
+                    text_labels.append(alias)
+                else:
+                    destination_kinds[alias] = kind
 
         # Build union IR recursively
         union_ir = None
@@ -727,6 +740,7 @@ class Query(
                 else None
             ),
             text_labels=text_labels,
+            destination_kinds=destination_kinds,
             bind_types=self._bind_types_for_query(descriptors),
             column_db_types=self._column_db_types_for_query(descriptors),
             model=_model_key(self.model_class),

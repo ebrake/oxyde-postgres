@@ -199,6 +199,20 @@ pub enum AggregateOp {
     Min,
 }
 
+/// Native type accepted by a model field populated by an aggregate alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DestinationKind {
+    Int,
+    Float,
+    Decimal,
+    Timedelta,
+    DateTime,
+    Date,
+    Time,
+    Uuid,
+}
+
 /// Aggregate specification
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Aggregate {
@@ -377,9 +391,14 @@ pub struct QueryIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_columns: Option<HashSet<String>>,
 
-    /// Output labels whose destination model fields preserve wire strings.
+    /// Output labels whose destination model fields preserve wire strings,
+    /// including Pydantic Json fields. Takes precedence over destination kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_labels: Option<HashSet<String>>,
+
+    /// Native types accepted by aggregate destination fields, keyed by output label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_kinds: Option<HashMap<String, DestinationKind>>,
 
     /// Verbatim `db_type` overrides, keyed like `column_types`. Filters on
     /// PostgreSQL cast array values and array-lookup operands to an array
@@ -524,6 +543,7 @@ impl Default for QueryIR {
             result_kinds: None,
             text_columns: None,
             text_labels: None,
+            destination_kinds: None,
             column_db_types: None,
             bind_types: None,
             filter_tree: None,
@@ -937,10 +957,13 @@ mod tests {
                     .collect()
             });
             let text_labels = (result_kinds == Some(true)).then(|| HashSet::from(["total".into()]));
+            let destination_kinds = (result_kinds == Some(true))
+                .then(|| HashMap::from([("mean".into(), DestinationKind::Decimal)]));
             let ir = QueryIR {
                 result_kinds,
                 text_columns: text_columns.clone(),
                 text_labels: text_labels.clone(),
+                destination_kinds: destination_kinds.clone(),
                 ..Default::default()
             };
             let bytes = rmp_serde::to_vec_named(&ir).unwrap();
@@ -948,6 +971,7 @@ mod tests {
             assert_eq!(decoded.result_kinds, result_kinds);
             assert_eq!(decoded.text_columns, text_columns);
             assert_eq!(decoded.text_labels, text_labels);
+            assert_eq!(decoded.destination_kinds, destination_kinds);
             let map: HashMap<String, rmpv::Value> = rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(
                 map.get("result_kinds").and_then(rmpv::Value::as_bool),
@@ -956,6 +980,10 @@ mod tests {
             assert_eq!(map.contains_key("result_kinds"), result_kinds.is_some());
             assert_eq!(map.contains_key("text_columns"), text_columns.is_some());
             assert_eq!(map.contains_key("text_labels"), text_labels.is_some());
+            assert_eq!(
+                map.contains_key("destination_kinds"),
+                destination_kinds.is_some()
+            );
         }
     }
 
