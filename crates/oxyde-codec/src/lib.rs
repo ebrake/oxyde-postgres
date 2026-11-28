@@ -56,7 +56,7 @@
 //! - No data validation (handled by Pydantic in Python)
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 pub mod extensions;
@@ -375,7 +375,11 @@ pub struct QueryIR {
 
     /// Columns whose Python fields preserve wire strings, keyed like `column_types`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text_columns: Option<std::collections::HashSet<String>>,
+    pub text_columns: Option<HashSet<String>>,
+
+    /// Output labels whose destination model fields preserve wire strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_labels: Option<HashSet<String>>,
 
     /// Verbatim `db_type` overrides, keyed like `column_types`. Filters on
     /// PostgreSQL cast array values and array-lookup operands to an array
@@ -519,6 +523,7 @@ impl Default for QueryIR {
             column_types: None,
             result_kinds: None,
             text_columns: None,
+            text_labels: None,
             column_db_types: None,
             bind_types: None,
             filter_tree: None,
@@ -931,15 +936,18 @@ mod tests {
                     .into_iter()
                     .collect()
             });
+            let text_labels = (result_kinds == Some(true)).then(|| HashSet::from(["total".into()]));
             let ir = QueryIR {
                 result_kinds,
                 text_columns: text_columns.clone(),
+                text_labels: text_labels.clone(),
                 ..Default::default()
             };
             let bytes = rmp_serde::to_vec_named(&ir).unwrap();
             let decoded: QueryIR = rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(decoded.result_kinds, result_kinds);
             assert_eq!(decoded.text_columns, text_columns);
+            assert_eq!(decoded.text_labels, text_labels);
             let map: HashMap<String, rmpv::Value> = rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(
                 map.get("result_kinds").and_then(rmpv::Value::as_bool),
@@ -947,6 +955,7 @@ mod tests {
             );
             assert_eq!(map.contains_key("result_kinds"), result_kinds.is_some());
             assert_eq!(map.contains_key("text_columns"), text_columns.is_some());
+            assert_eq!(map.contains_key("text_labels"), text_labels.is_some());
         }
     }
 

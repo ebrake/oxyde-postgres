@@ -151,6 +151,7 @@ async fn postgres_end_to_end_pipeline() {
         column_types: None,
         result_kinds: None,
         text_columns: None,
+        text_labels: None,
         column_db_types: None,
         bind_types: None,
         filter_tree: None,
@@ -194,6 +195,7 @@ async fn postgres_end_to_end_pipeline() {
         column_types: None,
         result_kinds: None,
         text_columns: None,
+        text_labels: None,
         column_db_types: None,
         bind_types: None,
         filter_tree: Some(FilterNode::Condition(Filter {

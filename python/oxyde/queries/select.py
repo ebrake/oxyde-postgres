@@ -407,10 +407,16 @@ class Query(
 
         return column_types or None
 
-    def _text_column_refs(self, join_specs: list[_JoinDescriptor]) -> list[str]:
-        columns = set(self.model_class._db_meta.text_columns)
+    def _text_column_refs(
+        self, join_specs: list[_JoinDescriptor], *, for_models: bool
+    ) -> list[str]:
+        def wire_columns(model: type[Model]) -> frozenset[str]:
+            metadata = model._db_meta
+            return metadata.model_wire_columns if for_models else metadata.text_columns
+
+        columns = set(wire_columns(self.model_class))
         for descriptor in join_specs:
-            target_columns = descriptor.target_model._db_meta.text_columns
+            target_columns = wire_columns(descriptor.target_model)
             columns.update(
                 f"{descriptor.alias}.{column}"
                 for _, column in descriptor.columns
@@ -684,6 +690,20 @@ class Query(
         ]
         output_labels = self._grouped_labels(join_specs)[0] if grouped else None
         descriptors = list(join_specs.values())
+        text_labels = None
+        if for_models and result_kinds and aggregate_annotations:
+            metadata = self.model_class._db_meta
+            text_labels = [
+                alias
+                for alias in aggregate_annotations
+                if (
+                    destination := metadata.field_metadata.get(
+                        metadata.reverse_column_map.get(alias, alias)
+                    )
+                )
+                is not None
+                and destination.db_column in metadata.model_wire_columns
+            ]
 
         # Build union IR recursively
         union_ir = None
@@ -701,7 +721,12 @@ class Query(
             columns=db_columns,
             column_types=self._column_types_for_query(descriptors),
             result_kinds=result_kinds,
-            text_columns=self._text_column_refs(descriptors) if result_kinds else None,
+            text_columns=(
+                self._text_column_refs(descriptors, for_models=for_models)
+                if result_kinds
+                else None
+            ),
+            text_labels=text_labels,
             bind_types=self._bind_types_for_query(descriptors),
             column_db_types=self._column_db_types_for_query(descriptors),
             model=_model_key(self.model_class),
