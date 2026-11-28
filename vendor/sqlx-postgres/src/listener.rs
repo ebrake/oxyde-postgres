@@ -1,11 +1,14 @@
 use std::fmt::{self, Debug};
+use std::io;
 use std::str::from_utf8;
+use std::time::{Duration, Instant};
 
 use futures_channel::mpsc;
 use futures_core::future::BoxFuture;
 use futures_core::stream::{BoxStream, Stream};
 use futures_util::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use sqlx_core::acquire::Acquire;
+use sqlx_core::rt;
 use sqlx_core::sql_str::{AssertSqlSafe, SqlStr};
 use sqlx_core::transaction::Transaction;
 use sqlx_core::Either;
@@ -32,6 +35,40 @@ pub struct PgListener {
     channels: Vec<String>,
     ignore_close_event: bool,
     eager_reconnect: bool,
+    discard_connection_on_drop: bool,
+    // oxyde patch: Track retry time across short-lived subscriptions.
+    connected_at: Option<Instant>,
+    retry: Option<RetryEpisode>,
+}
+
+struct RetryEpisode {
+    started: Instant,
+    connected: Duration,
+    backoff: Duration,
+    last_io: Option<io::Error>,
+}
+
+impl RetryEpisode {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            connected: Duration::ZERO,
+            backoff: Duration::ZERO,
+            last_io: None,
+        }
+    }
+}
+
+// oxyde patch: Discard the connection if re-subscribing fails or is interrupted.
+struct PendingListenerConnection(Option<PoolConnection<Postgres>>);
+
+impl Drop for PendingListenerConnection {
+    fn drop(&mut self) {
+        if let Some(mut connection) = self.0.take() {
+            connection.inner.stream.notifications = None;
+            drop(connection.detach());
+        }
+    }
 }
 
 /// An asynchronous notification from Postgres.
@@ -72,6 +109,9 @@ impl PgListener {
             channels: Vec::new(),
             ignore_close_event: false,
             eager_reconnect: true,
+            discard_connection_on_drop: false,
+            connected_at: Some(Instant::now()),
+            retry: None,
         })
     }
 
@@ -109,6 +149,12 @@ impl PgListener {
     /// have been.
     pub fn eager_reconnect(&mut self, val: bool) {
         self.eager_reconnect = val;
+    }
+
+    /// Close the connection immediately when lost or when the listener is dropped.
+    /// Defaults to `false`, which lets the listener clean up in the background.
+    pub fn discard_connection_on_drop(&mut self, val: bool) {
+        self.discard_connection_on_drop = val;
     }
 
     /// Starts listening for notifications on a channel.
@@ -175,17 +221,63 @@ impl PgListener {
     #[inline]
     async fn connect_if_needed(&mut self) -> Result<(), Error> {
         if self.connection.is_none() {
-            let mut connection = self.pool.acquire().await?;
-            connection.inner.stream.notifications = self.buffer_tx.take();
+            let mut pending = PendingListenerConnection(Some(self.pool.acquire().await?));
+            let connection = pending.0.as_mut().unwrap();
+            // Keep the sender across failed or cancelled LISTEN attempts.
+            connection.inner.stream.notifications = self.buffer_tx.clone();
 
             connection
                 .execute(AssertSqlSafe(build_listen_all_query(&self.channels)))
                 .await?;
 
-            self.connection = Some(connection);
+            self.connection = pending.0.take();
+            self.connected_at = Some(Instant::now());
+            self.buffer_tx = None;
         }
 
         Ok(())
+    }
+
+    async fn reconnect(&mut self) -> Result<(), Error> {
+        // oxyde patch: Share a budget across acquires, LISTEN, backoff, and
+        // repeated disconnects, counting only time spent disconnected.
+        let budget = self.pool.options().get_acquire_timeout();
+        let max_backoff = Duration::from_secs(1).min(budget / 5);
+        let initial_backoff = Duration::from_millis(10).min(max_backoff);
+
+        loop {
+            let retry = self.retry.get_or_insert_with(RetryEpisode::new);
+            let disconnected = retry.started.elapsed().saturating_sub(retry.connected);
+            let remaining = budget.saturating_sub(disconnected);
+            let backoff = retry.backoff;
+            let result = if remaining.is_zero() {
+                None
+            } else {
+                rt::timeout(remaining, async {
+                    if !backoff.is_zero() {
+                        rt::sleep(backoff).await;
+                    }
+                    self.retry.as_mut().unwrap().backoff =
+                        (backoff * 2).max(initial_backoff).min(max_backoff);
+                    self.connect_if_needed().await
+                })
+                .await
+                .ok()
+            };
+
+            match result {
+                Some(Ok(())) => return Ok(()),
+                Some(Err(Error::Io(error))) => self.retry.as_mut().unwrap().last_io = Some(error),
+                Some(Err(error)) => {
+                    self.retry = None;
+                    return Err(error);
+                }
+                None => {
+                    let last_io = self.retry.take().and_then(|retry| retry.last_io);
+                    return Err(last_io.map_or(Error::PoolTimedOut, Error::Io));
+                }
+            }
+        }
     }
 
     #[inline]
@@ -257,30 +349,49 @@ impl PgListener {
     ///
     /// [`eager_reconnect`]: PgListener::eager_reconnect
     pub async fn try_recv(&mut self) -> Result<Option<PgNotification>, Error> {
+        // Flush the buffer first. It only fills when the listener is used as a connection.
+        if let Some(notification) = self.next_buffered() {
+            return Ok(Some(notification));
+        }
+
+        if self.connection.is_none() {
+            self.reconnect().await?;
+            // oxyde patch: LISTEN can buffer notifications before ReadyForQuery.
+            if let Some(notification) = self.next_buffered() {
+                return Ok(Some(notification));
+            }
+        }
+
         match self.recv_without_recovery().await {
-            Ok(notification) => Ok(Some(notification)),
+            Ok(notification) => {
+                self.retry = None;
+                Ok(Some(notification))
+            }
 
             // The connection is dead, ensure that it is dropped,
             // update self state
-            Err(Error::Io(_)) => {
+            Err(Error::Io(error)) => {
+                if let Some(connected_at) = self.connected_at.take() {
+                    let connected = connected_at.elapsed();
+                    if connected >= self.pool.options().get_acquire_timeout() {
+                        self.retry = None;
+                    } else if let Some(retry) = &mut self.retry {
+                        retry.connected += connected;
+                    }
+                }
+                self.retry.get_or_insert_with(RetryEpisode::new).last_io = Some(error);
+
                 if let Some(mut conn) = self.connection.take() {
                     self.buffer_tx = conn.inner.stream.notifications.take();
-                    // Close the connection in a background task, so we can continue.
-                    conn.close_on_drop();
+                    if self.discard_connection_on_drop {
+                        drop(conn.detach());
+                    } else {
+                        conn.close_on_drop();
+                    }
                 }
 
                 if self.eager_reconnect {
-                    // If reconnecting fails due to an IO error - retry
-                    // if the pool is unable to get a new working connection
-                    // it will eventually error out with Error::PoolTimedOut and
-                    // end this loop
-                    loop {
-                        match self.connection().await {
-                            Ok(_) => break,
-                            Err(Error::Io(_)) => continue,
-                            Err(e) => return Err(e),
-                        }
-                    }
+                    self.reconnect().await?;
                 }
 
                 // lost connection
@@ -291,12 +402,6 @@ impl PgListener {
     }
 
     async fn recv_without_recovery(&mut self) -> Result<PgNotification, Error> {
-        // Flush the buffer first, if anything
-        // This would only fill up if this listener is used as a connection
-        if let Some(notification) = self.next_buffered() {
-            return Ok(notification);
-        }
-
         // Fetch our `CloseEvent` listener, if applicable.
         let mut close_event = (!self.ignore_close_event).then(|| self.pool.close_event());
 
@@ -337,6 +442,7 @@ impl PgListener {
     /// This is helpful if you want to retrieve all buffered notifications and process them in batches.
     pub fn next_buffered(&mut self) -> Option<PgNotification> {
         if let Ok(notification) = self.buffer_rx.try_recv() {
+            self.retry = None;
             Some(PgNotification(notification))
         } else {
             None
@@ -361,6 +467,12 @@ impl PgListener {
 impl Drop for PgListener {
     fn drop(&mut self) {
         if let Some(mut conn) = self.connection.take() {
+            if self.discard_connection_on_drop {
+                conn.inner.stream.notifications = None;
+                drop(conn.detach());
+                return;
+            }
+
             let fut = async move {
                 let _ = conn.execute("UNLISTEN *").await;
 

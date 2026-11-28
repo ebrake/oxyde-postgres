@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `db.listen()` subscribes to PostgreSQL notifications with one dedicated connection
+  outside the named pool's limit. See [upstream PR #48](https://github.com/mr-fatalyst/oxyde/pull/48).
+- Connection and pool failures, including acquire timeouts, now raise `DatabaseError`,
+  a subclass of `RuntimeError`.
+- Listener reconnect attempts share the named pool's acquire-timeout budget and backoff,
+  including when replacement connections drop immediately after `LISTEN`.
+- Initial listener subscriptions are bounded by the named pool's acquire timeout.
+- Closing a listener releases its dedicated connection immediately.
+- Listeners stay open when a receive raises a transient connection error, including when
+  a read-only standby rejects `LISTEN`. A terminal receive error raises `DatabaseError` and
+  closes the listener. Later receives and iteration raise `db.ListenerClosedError` with
+  the original error message. The listener example keeps one pending receive across
+  periodic timeouts.
+
 - The Rust core builds Python rows for model reads, joins, prefetches, and
   projected SELECTs. Clients use `execute_rows()` in place of MessagePack when
   it appears at the same or an earlier position than `execute()` in the method
