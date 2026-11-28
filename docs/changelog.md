@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — PostgreSQL notifications and native SELECT rows
 
 - `db.listen()` subscribes to PostgreSQL notifications with one dedicated connection
   outside the named pool's limit. See [upstream PR #48](https://github.com/mr-fatalyst/oxyde/pull/48).
@@ -43,14 +43,24 @@
   target model across all operands and retain their declared types.
 - The bundled Rust core ABI is now 3.
 
-Median query latency across seven alternating release-build runs on
-PostgreSQL 18.6 with 1,000 rows and six columns.
+### Query benchmarks
 
-| Operation | Before | After | Reduction |
-| :--- | ---: | ---: | ---: |
-| `all()` | 2,158.8 µs | 1,917.2 µs | 11.2% |
-| `values()` | 1,893.5 µs | 1,354.0 µs | 28.5% |
-| `fetch_msgpack()` | 999.9 µs | 926.8 µs | 7.3% |
+Both comparisons report median query latency across seven alternating
+release-build runs on PostgreSQL 18.6 with 1,000 rows and six columns.
+
+[Native SELECT row changes (PR #30)](https://github.com/ebrake/oxyde-postgres/pull/30)
+
+| Operation | Before | After | Latency reduction | Speedup |
+| :--- | ---: | ---: | ---: | ---: |
+| `all()` | 2,158.8 µs | 1,917.2 µs | 11.2% | 1.13× |
+| `values()` | 1,893.5 µs | 1,354.0 µs | 28.5% | 1.40× |
+| `fetch_msgpack()` | 999.9 µs | 926.8 µs | 7.3% | 1.08× |
+
+[Shared driver cell decoding (PR #31)](https://github.com/ebrake/oxyde-postgres/pull/31)
+
+| Operation | Before | After | Latency reduction | Speedup |
+| :--- | ---: | ---: | ---: | ---: |
+| `fetch_msgpack()` | 1,014.6 µs | 906.1 µs | 10.7% | 1.12× |
 
 ## 0.5.0 — Bundled Rust core and PostgreSQL 19 features
 
