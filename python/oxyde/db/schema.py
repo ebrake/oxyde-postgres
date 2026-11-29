@@ -28,6 +28,13 @@ async def create_tables(database: AsyncDatabase) -> None:
     empty: dict[str, Any] = {"version": 1, "tables": {}}
     ops_json = migration_compute_diff(json.dumps(empty), json.dumps(current))
     statements = migration_to_sql(ops_json, dialect)
+    if any(table.get("hypertable") for table in current["tables"].values()):
+        from oxyde.db.transaction import AsyncTransaction
+
+        async with AsyncTransaction(database) as tx:
+            for sql in statements:
+                await execute_raw(sql, client=tx)
+        return
     for sql in statements:
         await execute_raw(sql, client=database)
 

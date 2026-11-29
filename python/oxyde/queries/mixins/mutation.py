@@ -431,9 +431,28 @@ class MutationMixin(Generic[TModel]):
         _prepare_fk_columns(instance, None)
         payload = _dump_insert_data(instance)
         pk_field = self._primary_key_field()
+        conflict_columns = None
+        key_fields: set[str] = set()
         if upsert:
             assert pk_field is not None
-            if payload.get(pk_field) is None:
+            meta = self.model_class._db_meta
+            key_fields.add(pk_field)
+            if meta.has_composite_key:
+                assert meta.primary_key is not None
+                conflict_columns = meta.primary_key
+                key_fields.update(
+                    meta.reverse_column_map.get(column, column)
+                    for column in conflict_columns
+                )
+                missing = sorted(
+                    field for field in key_fields if payload.get(field) is None
+                )
+                if missing:
+                    raise ManagerError(
+                        "A default-key upsert requires all primary key values "
+                        f"in the insert payload; missing: {', '.join(missing)}"
+                    )
+            elif payload.get(pk_field) is None:
                 raise ManagerError(
                     "pre_save cleared the primary key for a default-key upsert"
                 )
@@ -446,20 +465,21 @@ class MutationMixin(Generic[TModel]):
             assert query._on_conflict is not None
             inserted_alias = query._on_conflict["inserted_alias"]
         elif upsert:
-            assert pk_field is not None
             if update_fields is None:
-                excluded = [field for field in payload if field != pk_field]
+                excluded = [field for field in payload if field not in key_fields]
                 explicit = {}
             else:
-                requested = update_fields - {pk_field}
+                requested = update_fields - key_fields
                 excluded = sorted(requested & payload.keys())
                 explicit = _dump_update_data(instance, requested - payload.keys())
             if excluded or explicit:
-                query = query.on_conflict_update(excluded, values=explicit)
+                query = query.on_conflict_update(
+                    excluded, values=explicit, columns=conflict_columns
+                )
                 assert query._on_conflict is not None
                 inserted_alias = query._on_conflict["inserted_alias"]
             else:
-                query = query.on_conflict_do_nothing()
+                query = query.on_conflict_do_nothing(columns=conflict_columns)
         result = await self._run_mutation(query, exec_client)
 
         inserted = inserted_alias is None
@@ -584,6 +604,9 @@ class MutationMixin(Generic[TModel]):
                 for instance, payload in zip(batch, payloads):
                     instance.model_fields_set.update(payload.keys() - {pk_field})
             if pk_field is None or pk_adapter is None:
+                if all_inserted:
+                    for instance in batch:
+                        instance._mark_row_persisted()
                 continue
 
             if len(ids) == count and all(key is not None for key in ids):
@@ -591,6 +614,7 @@ class MutationMixin(Generic[TModel]):
                 for instance, key, payload in zip(batch, keys, payloads):
                     setattr(instance, pk_field, key)
                     instance.model_fields_set.update(payload)
+                    instance._mark_row_persisted()
                 continue
 
             submitted = [

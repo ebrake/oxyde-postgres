@@ -265,13 +265,19 @@ def extract_current_schema(dialect: str = "postgres") -> dict[str, Any]:
             }
         }
     """
+    return _extract_models_schema(iter_tables(), dialect)
+
+
+def _extract_models_schema(
+    models: tuple[type[Model], ...], dialect: str, *, emit_warnings: bool = True
+) -> dict[str, Any]:
     from oxyde.migrations.utils import validate_dialect
 
     validate_dialect(dialect)
     tables = {}
     extensions: set[str] = set()
 
-    for model_cls in iter_tables():
+    for model_cls in models:
         meta = model_cls._db_meta
         extensions.update(meta.extensions)
         table_name = meta.table_name
@@ -386,13 +392,14 @@ def extract_current_schema(dialect: str = "postgres") -> dict[str, Any]:
 
             column = field_meta.db_column
             if frozenset([column]) in declared_column_sets:
-                warnings.warn(
-                    f"Field '{field_name}' on table '{meta.table_name}' declares "
-                    f"db_index=True, but Meta.indexes already contains an index "
-                    f"on ('{column}',). Skipping the field-level index — drop "
-                    "one of the two declarations.",
-                    stacklevel=2,
-                )
+                if emit_warnings:
+                    warnings.warn(
+                        f"Field '{field_name}' on table '{meta.table_name}' declares "
+                        f"db_index=True, but Meta.indexes already contains an index "
+                        f"on ('{column}',). Skipping the field-level index — drop "
+                        "one of the two declarations.",
+                        stacklevel=2,
+                    )
                 continue
 
             indexes.append(
@@ -440,6 +447,20 @@ def extract_current_schema(dialect: str = "postgres") -> dict[str, Any]:
 
         # Build table definition
         tables[meta.table_name] = {
+            **(
+                {
+                    "hypertable": {
+                        "time_column": meta.hypertable_column,
+                        **(
+                            {"migrate_data": True}
+                            if meta.hypertable.migrate_data
+                            else {}
+                        ),
+                    }
+                }
+                if meta.hypertable is not None
+                else {}
+            ),
             **(
                 {"primary_key": list(meta.primary_key)}
                 if meta.primary_key is not None

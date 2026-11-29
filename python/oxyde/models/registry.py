@@ -96,19 +96,34 @@ def _finalize_model(model: type[Model]) -> bool:
 
     meta = model._db_meta
     meta._model = model
-    if meta.primary_key_fields is not None:
+    if meta.primary_key_fields is not None or meta.hypertable is not None:
         from oxyde.models.metadata import is_column_field
 
-        mapped = []
-        for name in meta.primary_key_fields:
+        def column(name: str, option: str) -> str:
             field = meta.field_metadata.get(name)
             if field is None or not is_column_field(field):
                 raise ValueError(
-                    f"{model.__qualname__}.Meta.primary_key: {name!r} is not a stored model field"
+                    f"{model.__qualname__}.Meta.{option}: {name!r} is not a stored model field"
                 )
-            mapped.append(field.db_column)
-        meta.primary_key = tuple(mapped)
-        _ = meta.key_descriptor
+            return field.db_column
+
+        if meta.primary_key_fields is not None:
+            meta.primary_key = tuple(
+                column(n, "primary_key") for n in meta.primary_key_fields
+            )
+            _ = meta.key_descriptor
+        if meta.hypertable is not None:
+            from oxyde.migrations.extract import _extract_models_schema
+
+            declaration = meta.hypertable
+            if declaration.primary_key is not None and meta.primary_key != tuple(
+                column(n, "hypertable") for n in declaration.primary_key
+            ):
+                raise ValueError(
+                    f"{model.__qualname__}: conflicting primary_key declarations"
+                )
+            meta.hypertable_column = column(declaration.time_column, "hypertable")
+            _extract_models_schema((model,), "postgres", emit_warnings=False)
 
     return True
 

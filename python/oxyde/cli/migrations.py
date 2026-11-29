@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from contextlib import ExitStack
 from pathlib import Path
 
 import typer
@@ -15,6 +16,7 @@ from oxyde.cli.app import (
 )
 from oxyde.migrations.config import import_models
 from oxyde.migrations.replay import MigrationReplayError
+from oxyde.migrations.utils import list_migration_files
 
 
 @app.command()
@@ -30,7 +32,7 @@ def makemigrations(
     Scans all Model subclasses, replays existing migrations,
     computes diff, and generates a new migration file if changes detected.
     """
-    from oxyde.core import migration_compute_diff
+    from oxyde.core import migration_compute_diff, migration_infer_name
     from oxyde.migrations import (
         extract_current_schema,
         generate_migration_file,
@@ -77,7 +79,7 @@ def makemigrations(
     else:
         try:
             old_schema = replay_migrations(config.migrations_dir)
-            migration_count = len(list(migrations_path.glob("[0-9]*.py")))
+            migration_count = len(list_migration_files(migrations_path))
             typer.echo(f"   ✅ Replayed {migration_count} migration(s)")
         except MigrationReplayError as e:
             typer.secho(f"❌ {e}", fg=typer.colors.RED)
@@ -124,6 +126,14 @@ def makemigrations(
                 typer.echo(f"      - Add column: {op['table']}.{op['field']['name']}")
             elif op_type == "drop_column":
                 typer.echo(f"      - Drop column: {op['table']}.{op['field']}")
+            elif op_type == "convert_to_hypertable":
+                typer.echo(
+                    f"      - Convert {op['table']} to a hypertable on {op['time_column']}"
+                )
+            elif op_type == "set_hypertable_state":
+                typer.echo(
+                    f"      - Manual hypertable migration required for {op['table']}"
+                )
             elif op_type == "alter_enum_type":
                 typer.secho(
                     f"      - Manual enum change: {op['name']} "
@@ -145,22 +155,49 @@ def makemigrations(
         typer.secho(f"   ❌ Error computing diff: {e}", fg=typer.colors.RED)
         raise typer.Exit(1)
 
-    # Step 4: Generate migration file
+    # Enum additions run outside the transaction that hypertable DDL requires.
+    batches = [(operations, name)]
+    if any(
+        op["type"] == "convert_to_hypertable"
+        or (op["type"] == "create_table" and op["table"].get("hypertable") is not None)
+        for op in operations
+    ):
+        enum_additions = [op for op in operations if op["type"] == "add_enum_value"]
+        if enum_additions:
+            remaining = [op for op in operations if op["type"] != "add_enum_value"]
+            batches = [(enum_additions, None), (remaining, name)]
+
+    # Step 4: Generate migration files
     typer.echo()
     if dry_run:
-        typer.secho("   [DRY RUN] Would create migration file", fg=typer.colors.YELLOW)
-        typer.echo(f"   Migration name: {name or 'auto'}")
-        typer.echo(f"   Operations: {len(operations)}")
+        for batch, batch_name in batches:
+            if len(batches) > 1 and batch_name is None:
+                batch_name = migration_infer_name(json.dumps(batch))
+            typer.secho(
+                "   [DRY RUN] Would create migration file", fg=typer.colors.YELLOW
+            )
+            typer.echo(f"   Migration name: {batch_name or 'auto'}")
+            typer.echo(f"   Operations: {len(batch)}")
     else:
         typer.echo("4️⃣  Generating migration file...")
         try:
-            filepath = generate_migration_file(
-                operations,
-                migrations_dir=config.migrations_dir,
-                name=name,
-            )
-            typer.echo()
-            typer.secho(f"   ✅ Created: {filepath}", fg=typer.colors.GREEN, bold=True)
+            with ExitStack() as cleanup:
+                written: list[Path] = []
+                for batch, batch_name in batches:
+                    filepath = generate_migration_file(
+                        batch,
+                        migrations_dir=config.migrations_dir,
+                        name=batch_name,
+                        depends_on=written[-1].stem if written else None,
+                    )
+                    cleanup.callback(filepath.unlink, missing_ok=True)
+                    written.append(filepath)
+                cleanup.pop_all()
+            for filepath in written:
+                typer.echo()
+                typer.secho(
+                    f"   ✅ Created: {filepath}", fg=typer.colors.GREEN, bold=True
+                )
         except Exception as e:
             typer.secho(f"   ❌ Error generating migration: {e}", fg=typer.colors.RED)
             raise typer.Exit(1)
@@ -457,7 +494,14 @@ def sqlmigrate(
         resolved = []
         if any(
             op["type"]
-            in ("alter_column", "drop_column", "alter_primary_key", "drop_primary_key")
+            in (
+                "alter_column",
+                "drop_column",
+                "alter_primary_key",
+                "drop_primary_key",
+                "convert_to_hypertable",
+                "set_hypertable_state",
+            )
             for op in operations
         ):
             state = replay_migrations_up_to(
@@ -505,6 +549,10 @@ def sqlmigrate(
                     "(no SQL; extension remains installed)"
                 )
                 typer.echo()
+            if op.get("type") == "set_hypertable_state":
+                typer.echo(
+                    f"-- Manual hypertable migration for {op['table']} (state update has no SQL)"
+                )
             if op.get("type") == "alter_enum_type":
                 typer.secho(
                     f"-- manual migration required: enum {op['name']} "
@@ -550,8 +598,7 @@ def squash(
     from oxyde.migrations.squash import squash_migrations
 
     config = load_config_or_exit()
-    migrations_path = Path(config.migrations_dir)
-    files = sorted(migrations_path.glob("[0-9]*.py"))
+    files = list_migration_files(config.migrations_dir)
 
     if not files:
         typer.secho(

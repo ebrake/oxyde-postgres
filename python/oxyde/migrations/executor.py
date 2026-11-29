@@ -31,6 +31,7 @@ from oxyde.migrations.tracker import (
 )
 from oxyde.migrations.utils import (
     detect_dialect,
+    list_migration_files,
     load_migration_module,
     parse_query_result,
 )
@@ -170,9 +171,7 @@ def replay_migrations_up_to(
         SchemaState after replaying migrations
     """
     state = SchemaState()
-    migration_files = _topological_sort_migrations(
-        sorted(Path(migrations_dir).glob("[0-9]*.py"))
-    )
+    migration_files = _topological_sort_migrations(list_migration_files(migrations_dir))
 
     for filepath in migration_files:
         # Stop before target (or at target if include_target is False)
@@ -286,6 +285,7 @@ async def apply_migrations(
 
                 # Execute upgrade (collects SQL statements)
                 module.upgrade(ctx)
+                schema_state.finish_migration(migration_path.name)
 
                 # Execute collected SQL (wrapped in transaction for postgres)
                 await ctx._execute_collected_sql()

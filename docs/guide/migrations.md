@@ -919,3 +919,57 @@ oxyde showmigrations
 - [Models](models.md) — Model definition
 - [Fields](fields.md) — Field options
 - [Connections](connections.md) — Database connections
+
+## Hypertable migrations
+
+Install the TimescaleDB server binaries and configure PostgreSQL to preload
+the extension. On PostgreSQL 18, Oxyde requires TimescaleDB 2.23.0 or newer.
+A model with `Meta.hypertable` adds the extension requirement. Migrations
+create the extension if absent and check its installed version. On a managed
+service the administrator can enable it before running the migration.
+
+A new table is created with its final PK and indexes and then partitioned.
+Oxyde disables TimescaleDB's default time index. Use `db_index=True` or `Index`
+on the time column if your queries filter by time and the primary key starts
+with another column.
+For an existing table the generated migration first updates incompatible
+declared constraints, including the primary key when needed. A retained FK
+depending on the old key can prevent its replacement. Resolve that dependency
+explicitly before conversion. The conversion helper uses physical names:
+
+```python
+ctx.ensure_extension("timescaledb")
+ctx.convert_to_hypertable("reading", "observed_at", migrate_data=True)
+```
+
+The default `migrate_data=False` requires an empty table. For a populated
+table, set `migrate_data=True` on the model declaration **before generating**
+the conversion or edit the pending migration. Changing the flag on an
+already partitioned model produces no migration. Conversion locks the table
+and moves its rows into chunks. Allow time and disk space for this work.
+Run populated conversions in a maintenance window. Concurrent writes to
+FK-related tables can deadlock; quiesce writers or acquire
+`SHARE ROW EXCLUSIVE` locks on the referenced tables first, in consistent
+order in the same transaction. [TimescaleDB conversion documentation](https://www.tigerdata.com/docs/reference/timescaledb/hypertables/create_hypertable)
+
+An already converted table must have the requested single time dimension.
+The migration and `create_tables()` execute hypertable DDL in one database
+transaction. When the same changes also add values to an existing enum,
+`makemigrations` writes the enum additions first in a separate migration and
+makes the hypertable migration depend on it.
+
+A fresh-table downgrade drops the table. Downgrading a conversion,
+repartitioning, or returning to an ordinary table requires a hand-written
+data migration. Review both generated directions, replace the
+`ctx.require_manual(...)` guard with the necessary SQL, and keep the
+corresponding replay declaration after it:
+
+```python
+ctx.set_hypertable_state("reading", {"time_column": "observed_at"})
+# After rebuilding as an ordinary PostgreSQL table:
+ctx.set_hypertable_state("reading", None)
+```
+
+The state helper emits no SQL. Squash uses the recorded target definition
+to create the final schema on a fresh database. Removing the final inferred
+requirement leaves the database-wide extension installed.

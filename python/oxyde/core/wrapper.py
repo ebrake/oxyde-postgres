@@ -57,7 +57,7 @@ from collections.abc import Callable
 from typing import Any
 
 # Expected ABI version - must match __abi_version__ in Rust module
-EXPECTED_ABI_VERSION = 4
+EXPECTED_ABI_VERSION = 5
 
 _REINSTALL_CORE = (
     "Reinstall oxyde-postgres, or run make build-core-dev in a source checkout."

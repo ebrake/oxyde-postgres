@@ -85,16 +85,19 @@ class InsertQuery:
         return column
 
     def on_conflict_update(
-        self, update_fields: Iterable[str], values: dict[str, Any] | None = None
+        self,
+        update_fields: Iterable[str],
+        values: dict[str, Any] | None = None,
+        *,
+        columns: tuple[str, ...] | None = None,
     ) -> InsertQuery:
         """On primary-key conflict, assign proposed columns and explicit values."""
         clone = self._clone()
-        pk_column = self._identity_conflict_target()
         update_columns = _map_values_to_columns(
             self.model_class, dict.fromkeys(update_fields)
         )
         clone._on_conflict = {
-            "columns": [pk_column],
+            "columns": self._conflict_columns(columns),
             "action": "update",
             "inserted_alias": self._inserted_alias(),
         }
@@ -109,17 +112,23 @@ class InsertQuery:
         if isinstance(fields, str):
             fields = [fields]
         clone = self._clone()
-        columns = [db_column_for(self.model_class, field) for field in fields]
-        if self.model_class._db_meta.has_composite_key:
-            validate_conflict_target(self.model_class, columns)
-        else:
-            columns = list(dict.fromkeys(columns))
+        columns = tuple(db_column_for(self.model_class, field) for field in fields)
         clone._on_conflict = {
-            "columns": list(columns),
+            "columns": self._conflict_columns(columns),
             "action": "select",
             "inserted_alias": self._inserted_alias(),
         }
         return clone
+
+    def _conflict_columns(self, target: tuple[str, ...] | None) -> list[str]:
+        if target is None:
+            return [self._identity_conflict_target()]
+        columns = list(target)
+        if self.model_class._db_meta.has_composite_key:
+            validate_conflict_target(self.model_class, columns)
+        else:
+            columns = list(dict.fromkeys(columns))
+        return columns
 
     def _inserted_alias(self) -> str:
         table_columns = {
@@ -134,11 +143,15 @@ class InsertQuery:
             alias = f"{_INSERTED_ALIAS}_{suffix}"
         return alias
 
-    def on_conflict_do_nothing(self) -> InsertQuery:
+    def on_conflict_do_nothing(
+        self, *, columns: tuple[str, ...] | None = None
+    ) -> InsertQuery:
         """Skip the insert when the primary key already exists."""
         clone = self._clone()
-        pk_column = self._identity_conflict_target()
-        clone._on_conflict = {"columns": [pk_column], "action": "nothing"}
+        clone._on_conflict = {
+            "columns": self._conflict_columns(columns),
+            "action": "nothing",
+        }
         return clone
 
     def _get_pk_column(self) -> str | None:

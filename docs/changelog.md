@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 — Composite PostgreSQL primary keys
+## 0.7.0 — Composite primary keys and TimescaleDB hypertables
 
 - Table models can declare an ordered database primary key with `Meta.primary_key`.
   The scalar ORM identity and its generated sequence are preserved.
@@ -10,7 +10,12 @@
 - Composite-key models validate conflict targets against their declared unique
   keys before executing an insert. Joins and prefetch can identify related
   rows by an independently unique FK target.
-- This release bundles core ABI 4 with the Python package.
+- Declare a single time dimension with `Meta.hypertable = Hypertable(...)`.
+- Migrations install and check TimescaleDB, create hypertables, and convert
+  existing tables with optional data migration. Replay and squash retain the
+  declaration.
+- Repartitioning and conversion downgrades require explicit migration SQL.
+- This release bundles core ABI 5 with the Python package.
 
 ### Prefetch benchmarks
 
@@ -35,9 +40,6 @@ equality rules. The text fixture used a deterministic collation.
 | Integer | Reverse foreign key | 1,000 | 40,000 | 32.77 ms | 29.61 ms |
 | Integer | Many-to-many | 50 | 2,000 | 2.16 ms | 1.85 ms |
 | Integer | Many-to-many | 1,000 | 40,000 | 23.35 ms | 17.00 ms |
-| Text | Reverse foreign key | 50 | 2,000 | 2.47 ms | 2.64 ms |
-| Text | Reverse foreign key | 1,000 | 40,000 | 36.30 ms | 37.64 ms |
-| Text | Many-to-many | 50 | 2,000 | 2.44 ms | 2.71 ms |
 | Text | Many-to-many | 1,000 | 40,000 | 27.85 ms | 26.91 ms |
 
 ## 0.6.1 — Query performance and raw SQL validation

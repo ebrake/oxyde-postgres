@@ -65,8 +65,8 @@ pub mod migration;
 pub use extensions::{extension_for_opclass, extension_for_type, ExtensionName};
 pub use migration::{
     primary_key_name, unique_constraint_name, validate_key_columns, validate_model_key, CheckDef,
-    EnumFieldRef, FieldDef, ForeignKeyDef, IndexDef, IndexKey, KeyEffects, MigrateError,
-    MigrationOp, Snapshot, TableDef, UniqueKeys,
+    EnumFieldRef, FieldDef, ForeignKeyDef, HypertableDef, IndexDef, IndexKey, KeyEffects,
+    MigrateError, MigrationOp, Snapshot, TableDef, UniqueKeys,
 };
 
 /// Errors that can occur during IR serialization, deserialization, or validation.

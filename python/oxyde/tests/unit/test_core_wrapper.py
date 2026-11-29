@@ -21,14 +21,14 @@ async def test_stale_core_uses_raising_stubs(monkeypatch, capsys):
     stale_execute = AsyncMock()
     stale_render = Mock()
     stale_core.__dict__.update(
-        __abi_version__=3, execute=stale_execute, render_sql_debug=stale_render
+        __abi_version__=4, execute=stale_execute, render_sql_debug=stale_render
     )
     monkeypatch.setitem(sys.modules, "oxyde._oxyde_core", stale_core)
 
     functions = _load_functions()
 
     warning = capsys.readouterr().err
-    assert "ABI version mismatch: expected 4, got 3" in warning
+    assert "ABI version mismatch: expected 5, got 4" in warning
     assert "Reinstall oxyde-postgres, or run make build-core-dev" in warning
     with pytest.raises(RuntimeError, match="missing 'execute'"):
         await functions["execute"]("default", b"")
@@ -63,7 +63,7 @@ async def test_stale_core_uses_raising_stubs(monkeypatch, capsys):
 def test_native_rows_exports():
     core = pytest.importorskip("oxyde._oxyde_core")
 
-    assert core.__abi_version__ == 4
+    assert core.__abi_version__ == 5
     assert wrapper.execute_rows is core.execute_rows
     assert wrapper.execute_rows_in_transaction is core.execute_rows_in_transaction
     assert core.ResultRows.__module__ == "oxyde._oxyde_core"

@@ -118,6 +118,7 @@ python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
 markers = [
+    "timescale: requires a disposable TimescaleDB PostgreSQL 18 service",
     "requires_pg19: requires PostgreSQL 19 or newer",
     "requires_pre_pg19: requires PostgreSQL earlier than 19",
 ]

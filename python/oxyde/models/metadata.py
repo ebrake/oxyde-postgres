@@ -110,6 +110,37 @@ class RelationInfo:
     back_populates: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Hypertable:
+    """Partition a table by range on a stored model field using TimescaleDB."""
+
+    time_column: str
+    primary_key: tuple[str, ...] | list[str] | None = None
+    migrate_data: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.time_column, str) or not self.time_column:
+            raise ValueError("Hypertable.time_column must name a stored field")
+        if not isinstance(self.migrate_data, bool):
+            raise TypeError("Hypertable.migrate_data must be a boolean")
+        if self.primary_key is not None:
+            if not isinstance(self.primary_key, (list, tuple)) or not all(
+                isinstance(name, str) for name in self.primary_key
+            ):
+                raise TypeError(
+                    "Hypertable.primary_key must be a tuple or list of field names"
+                )
+            if not self.primary_key:
+                raise ValueError(
+                    "Hypertable.primary_key must contain at least one field name"
+                )
+            if len(set(self.primary_key)) != len(self.primary_key):
+                raise ValueError(
+                    "Hypertable.primary_key cannot contain duplicate field names"
+                )
+            object.__setattr__(self, "primary_key", tuple(self.primary_key))
+
+
 @dataclass(slots=True)
 class ModelMeta:
     """Container for model metadata."""
@@ -129,6 +160,8 @@ class ModelMeta:
     virtual_fields: frozenset[str] = frozenset()
     relations: dict[str, RelationInfo] = dataclass_field(default_factory=dict)
     extra: dict[str, Any] = dataclass_field(default_factory=dict)
+    hypertable: Hypertable | None = None
+    hypertable_column: str | None = None
     primary_key_fields: tuple[str, ...] | None = None
     primary_key: tuple[str, ...] | None = None
     _model: Any = dataclass_field(default=None, repr=False, compare=False)

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from oxyde.core import migration_infer_name
+from oxyde.migrations.utils import list_migration_files, migration_file_sort_key
 
 _EXTENSION_OPS = frozenset(
     {
@@ -124,6 +125,20 @@ def _operation_to_python(op: dict[str, Any], indent: str = "    ") -> str:
             key_args.append(f"_effects={op['effects']!r}")
         return f"{indent}ctx.{op_type}({', '.join(key_args)})"
 
+    elif op_type == "convert_to_hypertable":
+        flag = ", migrate_data=True" if op.get("migrate_data") else ""
+        return f"{indent}ctx.convert_to_hypertable({op['table']!r}, {op['time_column']!r}{flag})"
+
+    elif op_type == "set_hypertable_state":
+        message = op.get(
+            "message",
+            f"Manual hypertable migration required for {op['table']}. Replace this guard with SQL and keep the state update.",
+        )
+        return (
+            f"{indent}ctx.require_manual({message!r})\n"
+            f"{indent}ctx.set_hypertable_state({op['table']!r}, {op.get('new')!r})"
+        )
+
     elif op_type == "create_table":
         table = op["table"]
         tname = table["name"]
@@ -150,6 +165,8 @@ def _operation_to_python(op: dict[str, Any], indent: str = "    ") -> str:
             checks_repr = _python_repr(checks, indent=inner_indent)
             lines.append(f"{indent}    checks={checks_repr},")
 
+        if table.get("hypertable") is not None:
+            lines.append(f"{indent}    hypertable={table['hypertable']!r},")
         if table.get("primary_key") is not None:
             lines.append(f"{indent}    primary_key={table['primary_key']!r},")
         lines.append(f"{indent})")
@@ -268,22 +285,9 @@ def _get_next_migration_number(migrations_dir: str | Path) -> str:
     Returns:
         Next migration number as 4-digit string (e.g., "0001")
     """
-    migrations_path = Path(migrations_dir)
-    if not migrations_path.exists():
-        return "0001"
-
-    # Find existing migrations
-    existing = sorted(migrations_path.glob("[0-9]*.py"))
-    if not existing:
-        return "0001"
-
-    # Extract number from last migration
-    last_file = existing[-1].stem
-    try:
-        last_num = int(last_file.split("_")[0])
-        return f"{last_num + 1:04d}"
-    except ValueError, IndexError:
-        return "0001"
+    existing = list_migration_files(migrations_dir)
+    last_number = migration_file_sort_key(existing[-1])[0] if existing else 0
+    return f"{last_number + 1:04d}"
 
 
 def _get_previous_migration(migrations_dir: str | Path) -> str | None:
@@ -295,21 +299,16 @@ def _get_previous_migration(migrations_dir: str | Path) -> str | None:
     Returns:
         Name of the previous migration (without .py) or None if no migrations exist
     """
-    migrations_path = Path(migrations_dir)
-    if not migrations_path.exists():
-        return None
-
-    existing = sorted(migrations_path.glob("[0-9]*.py"))
-    if not existing:
-        return None
-
-    return existing[-1].stem
+    existing = list_migration_files(migrations_dir)
+    return existing[-1].stem if existing else None
 
 
 def generate_migration_file(
     operations: list[dict[str, Any]],
     migrations_dir: str | Path = "migrations",
     name: str | None = None,
+    *,
+    depends_on: str | None = None,
 ) -> Path:
     """Generate a Python migration file.
 
@@ -317,6 +316,7 @@ def generate_migration_file(
         operations: List of migration operations (from compute_diff)
         migrations_dir: Directory to write migration file
         name: Optional migration name (auto-inferred if not provided)
+        depends_on: Explicit prerequisite migration stem (latest if omitted)
 
     Returns:
         Path to generated migration file
@@ -339,8 +339,10 @@ def generate_migration_file(
     else:
         upgrade_body = "    pass  # No operations"
 
-    # Generate downgrade code (reverse operations)
-    downgrade_lines = []
+    # Restore hypertable dimensions before key and column changes in the same
+    # segment of the downgrade. Renames delimit segments.
+    hypertable_position = 0
+    downgrade_lines: list[str] = []
     for op in reversed(operations):
         op_type = op.get("type")
 
@@ -390,6 +392,20 @@ def generate_migration_file(
                 f"    )\n"
                 f"    ctx.require_manual({_python_repr(message)})"
             )
+        elif op_type in ("convert_to_hypertable", "set_hypertable_state"):
+            reverse_hypertable = {
+                "type": "set_hypertable_state",
+                "table": op["table"],
+                "new": op.get("old"),
+            }
+            if op_type == "convert_to_hypertable":
+                reverse_hypertable["message"] = (
+                    f"Irreversible hypertable conversion on {op['table']}. Replace this guard with manual SQL and keep the state update."
+                )
+            downgrade_lines.insert(
+                hypertable_position, _operation_to_python(reverse_hypertable)
+            )
+            hypertable_position += 1
         elif op_type in ("alter_primary_key", "drop_primary_key"):
             previous = op.get("old")
             reverse_key = {
@@ -407,7 +423,8 @@ def generate_migration_file(
             # Reverse drop_table by recreating the table from stored structure
             table_def = op.get("table")
             if table_def and (
-                table_def.get("primary_key") is not None
+                table_def.get("hypertable") is not None
+                or table_def.get("primary_key") is not None
                 or table_def.get("foreign_keys")
                 or table_def.get("checks")
             ):
@@ -457,9 +474,11 @@ def generate_migration_file(
             downgrade_lines.append(
                 f'    ctx.rename_table("{op["new_name"]}", "{op["old_name"]}")'
             )
+            hypertable_position = len(downgrade_lines)
         elif op_type == "rename_column":
             t, new, old = op["table"], op["new_name"], op["old_name"]
             downgrade_lines.append(f'    ctx.rename_column("{t}", "{new}", "{old}")')
+            hypertable_position = len(downgrade_lines)
         elif op_type == "alter_column":
             old_field, new_field = op.get("old_field"), op.get("new_field")
             if old_field and new_field:
@@ -526,12 +545,14 @@ def generate_migration_file(
                     f"    # TODO: Reverse drop_check for {op['table']}.{op['name']}"
                 )
 
-    downgrade_body = "\n".join(downgrade_lines) if downgrade_lines else "    pass"
+    downgrade_body = "\n".join(downgrade_lines) or "    pass"
 
     # Get previous migration for dependency
-    previous_migration = _get_previous_migration(migrations_path)
+    previous_migration = (
+        _get_previous_migration(migrations_path) if depends_on is None else depends_on
+    )
     depends_on_line = (
-        f'depends_on = "{previous_migration}"'
+        f"depends_on = {json.dumps(previous_migration, ensure_ascii=False)}"
         if previous_migration
         else "depends_on = None"
     )
@@ -555,8 +576,13 @@ def downgrade(ctx):
 {downgrade_body}
 '''
 
-    # Write file
-    filepath.write_text(content)
+    migration_file = filepath.open("x", encoding="utf-8")
+    try:
+        with migration_file:
+            migration_file.write(content)
+    except BaseException:
+        filepath.unlink(missing_ok=True)
+        raise
 
     return filepath
 

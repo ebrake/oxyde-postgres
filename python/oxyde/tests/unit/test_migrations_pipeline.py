@@ -24,13 +24,19 @@ from pathlib import Path
 
 import pytest
 
-from oxyde import Field, Index, Lower, Model
+from oxyde import Field, Hypertable, Index, Lower, Model
 from oxyde.core import migration_compute_diff, migration_to_sql
+from oxyde.exceptions import ManagerError
+from oxyde.migrations import get_migration_files
 from oxyde.migrations.context import MigrationContext
 from oxyde.migrations.extract import extract_current_schema
-from oxyde.migrations.generator import generate_migration_file
-from oxyde.migrations.replay import SchemaState, replay_migrations
-from oxyde.migrations.utils import load_migration_module
+from oxyde.migrations.generator import (
+    _get_next_migration_number,
+    _get_previous_migration,
+    generate_migration_file,
+)
+from oxyde.migrations.replay import MigrationReplayError, SchemaState, replay_migrations
+from oxyde.migrations.utils import list_migration_files, load_migration_module
 from oxyde.models.registry import clear_registry
 
 from .replay_parity import assert_migration_parity
@@ -43,6 +49,16 @@ PARTIAL_INDEX_DIALECTS = ["postgres"]
 class PublishState(Enum):
     DRAFT = "draft"
     PUBLISHED = "published"
+
+
+class ExtendedPublishState(Enum):
+    DRAFT = "draft"
+    PUBLISHED = "published"
+    ARCHIVED = "archived"
+
+
+# Both versions resolve to the same PostgreSQL enum type.
+ExtendedPublishState.__name__ = PublishState.__name__
 
 
 def _snapshot_from_models(models: list[type[Model]], dialect: str) -> dict:
@@ -1190,20 +1206,20 @@ def test_sqlmigrate_resolves_manual_drop_and_matches_execution(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_defaulted_composite_identity_rejects_singleton_save_before_dispatch():
+async def test_defaulted_composite_identity_requires_all_key_values_before_dispatch():
     from oxyde.tests.helpers import StubExecuteClient
 
     class Defaulted(Model):
         id: UUID = Field(default_factory=uuid4, db_pk=True)
-        part: int
+        part: int | None = None
 
         class Meta:
             is_table = True
             primary_key = ("id", "part")
 
     client = StubExecuteClient([])
-    with pytest.raises(ValueError, match=r"objects.create\(\).*db_unique=True"):
-        await Defaulted(part=1).save(client=client)
+    with pytest.raises(ManagerError, match="all primary key values.*missing: part"):
+        await Defaulted().save(client=client)
     assert client.calls == []
 
 
@@ -1499,3 +1515,543 @@ def test_makemigrations_shows_primary_key_change(tmp_path, monkeypatch, key, sum
     result = CliRunner().invoke(cli.app, ["makemigrations", "--dry-run"])
     assert result.exit_code == 0, result.output
     assert summary in result.output
+
+
+def test_hypertable_model_migration_roundtrip(tmp_path):
+    class Reading(Model):
+        id: int = Field(db_pk=True)
+        observed: int = Field(db_column="at")
+
+        class Meta:
+            is_table = True
+            primary_key = ("id", "observed")
+            hypertable = Hypertable("observed", ["id", "observed"], migrate_data=True)
+
+    target = _snapshot_from_models([Reading], "postgres")
+    assert target["extensions"] == ["timescaledb"]
+    definition = target["tables"]["reading"]["hypertable"]
+    assert definition == {"time_column": "at", "migrate_data": True}
+
+    empty = {"version": 1, "tables": {}}
+    def diff(old, new):
+        return json.loads(migration_compute_diff(json.dumps(old), json.dumps(new)))
+
+    ordinary = deepcopy(target)
+    del ordinary["tables"]["reading"]["hypertable"]
+    del ordinary["extensions"]
+    for initial, final in [(empty, target), (ordinary, target), (target, ordinary), (target, empty)]:
+        path = generate_migration_file(diff(initial, final), migrations_dir=tmp_path)
+        module = load_migration_module(path)
+        assert module is not None
+        replayed = assert_migration_parity(module, initial)
+        assert not diff(replayed, final)
+        from types import SimpleNamespace
+        restored = assert_migration_parity(SimpleNamespace(upgrade=module.downgrade), final)
+        assert not diff(restored, initial)
+
+    target2 = deepcopy(target)
+    target2["tables"]["reading"]["hypertable"] = {"time_column": "id"}
+    ops = diff(target, target2)
+    assert [op["type"] for op in ops] == ["set_hypertable_state"]
+    module = load_migration_module(generate_migration_file(ops, migrations_dir=tmp_path))
+    assert module is not None
+    for action in (module.upgrade, module.downgrade):
+        ctx = MigrationContext(mode="execute")
+        with pytest.raises(RuntimeError, match="Manual hypertable"):
+            action(ctx)
+        assert not ctx._sql_statements
+
+    ctx = MigrationContext(mode="collect")
+    ctx.create_table("reading", target["tables"]["reading"]["fields"], primary_key=["id", "at"], hypertable=definition)
+    ctx.rename_column("reading", "at", "measured")
+    state = SchemaState()
+    for op in ctx.get_collected_operations():
+        state.apply_operation(op)
+    assert state.tables["reading"]["hypertable"] == {**definition, "time_column": "measured"}
+
+
+def test_hypertable_dimension_validation():
+    with pytest.raises(
+        ValueError, match=r"Hypertable\.primary_key must contain at least one field name"
+    ):
+        Hypertable("at", ())
+    with pytest.raises(
+        ValueError, match=r"Hypertable\.primary_key cannot contain duplicate field names"
+    ):
+        Hypertable("at", ("id", "at", "at"))
+
+    with pytest.raises(ValueError, match="primary key"):
+        class MissingMember(Model):
+            id: int = Field(db_pk=True)
+            at: int
+
+            class Meta:
+                is_table = True
+                hypertable = Hypertable("at")
+
+    with pytest.raises(ValueError, match="unique index bad"):
+        class PartialUnique(Model):
+            id: int = Field(db_pk=True)
+            at: int
+
+            class Meta:
+                is_table = True
+                hypertable = Hypertable("at", ("id", "at"))
+                indexes = [Index(("id",), name="bad", unique=True, where="at > 0")]
+
+    with pytest.raises(ValueError, match="timestamp, or integer"):
+        class InvalidType(Model):
+            at: str = Field(db_pk=True)
+
+            class Meta:
+                is_table = True
+                hypertable = Hypertable("at")
+
+    with pytest.raises(ValueError, match="conflicting primary_key"):
+        class ConflictingKeys(Model):
+            id: int = Field(db_pk=True)
+            at: int
+
+            class Meta:
+                is_table = True
+                primary_key = ("id", "at")
+                hypertable = Hypertable("at", ("at", "id"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enum_first", [True, False])
+async def test_hypertable_conversion_requires_atomic_batch(enum_first, readings_table):
+    from unittest.mock import Mock
+    ctx = MigrationContext(mode="execute", db_conn=Mock())
+    ctx.create_table(
+        "readings",
+        readings_table["fields"],
+        primary_key=readings_table["primary_key"],
+    )
+    if enum_first:
+        ctx.add_enum_value("status", "new")
+    ctx.convert_to_hypertable("readings", "at")
+    if not enum_first:
+        ctx.execute("ALTER TYPE status ADD VALUE 'new'")
+    with pytest.raises(RuntimeError, match="separate migration"):
+        await ctx._execute_collected_sql()
+    assert ctx._sql_statements == []
+    assert not ctx._non_transactional_ddl
+    assert not ctx._requires_transaction
+
+
+@pytest.fixture
+def readings_table():
+    class Reading(Model):
+        id: int = Field(db_pk=True)
+        at: int
+
+        class Meta:
+            is_table = True
+            table_name = "readings"
+            hypertable = Hypertable("at", ("id", "at"))
+
+    return _snapshot_from_models([Reading], "postgres")["tables"]["readings"]
+
+
+@pytest.fixture
+def bad_dimension_migrations(tmp_path, readings_table):
+    generate_migration_file(
+        [{"type": "create_table", "table": readings_table}],
+        tmp_path,
+        "initial",
+    )
+    (tmp_path / "0002_bad_dimension.py").write_text(
+        'depends_on = "0001_initial"\n\n'
+        "def upgrade(ctx):\n"
+        '    ctx.execute("SELECT 1")\n'
+        '    ctx.set_hypertable_state("readings", {"time_column": "observed"})\n'
+    )
+    return tmp_path
+
+
+def test_replay_rejects_hypertable_state_with_missing_dimension(bad_dimension_migrations):
+    with pytest.raises(
+        MigrationReplayError,
+        match=(
+            r"0002_bad_dimension\.py: hypertable state after this migration is invalid: "
+            r'.*dimension "observed": expected a stored column'
+        ),
+    ):
+        replay_migrations(str(bad_dimension_migrations))
+
+
+def test_finish_migration_validates_pending_hypertable_state(readings_table, monkeypatch):
+    from unittest.mock import Mock
+
+    state = SchemaState()
+    state.apply_operation({"type": "create_table", "table": readings_table})
+    validate = Mock(wraps=state.validate_hypertables)
+    monkeypatch.setattr(state, "validate_hypertables", validate)
+
+    state.finish_migration("0001_initial.py")
+    validate.assert_not_called()
+
+    state.apply_operation(
+        {
+            "type": "set_hypertable_state",
+            "table": "readings",
+            "new": {"time_column": "observed"},
+        }
+    )
+    with pytest.raises(
+        MigrationReplayError,
+        match=(
+            r"0002_bad_dimension\.py: hypertable state after this migration is invalid: "
+            r'.*dimension "observed": expected a stored column\. '
+            r"Edit this migration file to correct the operation\."
+        ),
+    ):
+        state.finish_migration("0002_bad_dimension.py")
+
+    state.finish_migration("0003_next.py")
+    validate.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_apply_migrations_rejects_invalid_hypertable_before_sql(
+    bad_dimension_migrations, monkeypatch
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from oxyde.migrations import executor
+
+    connection = SimpleNamespace(url="postgresql://localhost/test")
+    release_lock = AsyncMock()
+    execute_sql = AsyncMock()
+    record = AsyncMock()
+    monkeypatch.setattr(executor, "ensure_migrations_table", AsyncMock())
+    monkeypatch.setattr(
+        executor, "get_applied_migrations", AsyncMock(return_value=["0001_initial"])
+    )
+    monkeypatch.setattr(
+        executor, "_get_connection_async", AsyncMock(return_value=connection)
+    )
+    monkeypatch.setattr(
+        executor, "_acquire_migration_lock", AsyncMock(return_value=(True, 123))
+    )
+    monkeypatch.setattr(executor, "_release_migration_lock", release_lock)
+    monkeypatch.setattr(MigrationContext, "_execute_collected_sql", execute_sql)
+    monkeypatch.setattr(executor, "record_migration", record)
+
+    with pytest.raises(
+        MigrationReplayError,
+        match=r"0002_bad_dimension\.py: hypertable state after this migration is invalid",
+    ):
+        await executor.apply_migrations(str(bad_dimension_migrations))
+
+    execute_sql.assert_not_called()
+    record.assert_not_called()
+    release_lock.assert_awaited_once_with(connection, "postgres", 123)
+
+
+def test_hypertable_dimension_change_replays_and_downgrade_restores_original_key(tmp_path):
+    from types import SimpleNamespace
+
+    class Before(Model):
+        id: int = Field(db_pk=True)
+        at: int
+
+        class Meta:
+            is_table = True
+            table_name = "readings"
+            hypertable = Hypertable("at", ("id", "at"))
+
+    class After(Model):
+        id: int = Field(db_pk=True)
+        ts: int
+
+        class Meta:
+            is_table = True
+            table_name = "readings"
+            hypertable = Hypertable("ts", ("id", "ts"))
+
+    def diff(old, new):
+        return json.loads(migration_compute_diff(json.dumps(old), json.dumps(new)))
+
+    before = _snapshot_from_models([Before], "postgres")
+    after = _snapshot_from_models([After], "postgres")
+    generate_migration_file(diff({"version": 1, "tables": {}}, before), tmp_path, "initial")
+    path = generate_migration_file(diff(before, after), tmp_path)
+    upgrade, downgrade = path.read_text().split("def downgrade(ctx):", 1)
+    assert (
+        upgrade.index("ctx.set_hypertable_state('readings', {'time_column': 'ts'})")
+        < upgrade.index("ctx.add_column(")
+        < upgrade.index("ctx.alter_primary_key(")
+    )
+    assert diff(replay_migrations(str(tmp_path)), after) == []
+    assert (
+        downgrade.index("ctx.require_manual(")
+        < downgrade.index("ctx.set_hypertable_state('readings', {'time_column': 'at'})")
+        < downgrade.index("ctx.add_column(")
+        < downgrade.index("ctx.alter_primary_key(")
+    )
+
+    module = load_migration_module(path)
+    assert module is not None
+    upgraded = assert_migration_parity(module, before)
+    assert diff(upgraded, after) == []
+    restored = assert_migration_parity(SimpleNamespace(upgrade=module.downgrade), upgraded)
+    assert diff(restored, before) == []
+
+
+@pytest.mark.parametrize("rename_column", [False, True], ids=["table", "column"])
+def test_hypertable_downgrade_reverses_renames_first(tmp_path, rename_column):
+    from types import SimpleNamespace
+
+    class Before(Model):
+        id: int
+        at: int
+
+        class Meta:
+            is_table = True
+            table_name = "readings"
+            primary_key = ("id", "at")
+
+    before = _snapshot_from_models([Before], "postgres")
+    if rename_column:
+        rename = {
+            "type": "rename_column",
+            "table": "readings",
+            "old_name": "at",
+            "new_name": "ts",
+        }
+        reverse_rename = 'ctx.rename_column("readings", "ts", "at")'
+    else:
+        rename = {"type": "rename_table", "old_name": "readings", "new_name": "archive"}
+        reverse_rename = 'ctx.rename_table("archive", "readings")'
+    path = generate_migration_file(
+        [
+            {"type": "convert_to_hypertable", "table": "readings", "time_column": "at"},
+            rename,
+        ],
+        tmp_path,
+    )
+    downgrade = path.read_text().split("def downgrade(ctx):", 1)[1]
+    assert downgrade.index(reverse_rename) < downgrade.index(
+        "ctx.set_hypertable_state('readings', None)"
+    )
+
+    module = load_migration_module(path)
+    assert module is not None
+    upgraded = assert_migration_parity(module, before)
+    restored = assert_migration_parity(SimpleNamespace(upgrade=module.downgrade), upgraded)
+    assert set(restored["tables"]) == {"readings"}
+    readings = restored["tables"]["readings"]
+    assert {field["name"] for field in readings["fields"]} == {"id", "at"}
+    assert readings.get("hypertable") is None
+
+
+def test_migration_numbers_roll_over_numerically(tmp_path):
+    first = tmp_path / "9999_last_four_digits.py"
+    first.write_text("depends_on = None\n")
+    assert _get_next_migration_number(tmp_path) == "10000"
+    assert _get_previous_migration(tmp_path) == first.stem
+
+    second = generate_migration_file([], tmp_path, "aaa", depends_on=first.stem)
+    assert second.name == "10000_aaa.py"
+    same_number = tmp_path / "10000_zzz.py"
+    same_number.write_text("depends_on = None\n")
+    assert _get_next_migration_number(tmp_path) == "10001"
+    assert _get_previous_migration(tmp_path) == same_number.stem
+    assert list_migration_files(tmp_path) == [first, second, same_number]
+    assert get_migration_files(str(tmp_path)) == [first, second, same_number]
+
+
+@pytest.mark.parametrize(
+    ("create_hypertable", "fail_second_write"),
+    [(False, False), (True, False), (False, True)],
+    ids=["convert", "create", "failed-write"],
+)
+def test_makemigrations_splits_enum_additions_from_hypertable_ddl(
+    tmp_path, monkeypatch, create_hypertable, fail_second_write
+):
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from oxyde.cli import migrations as cli
+    from oxyde.core import migration_infer_name
+    from oxyde.migrations import generator
+
+    class Before(Model):
+        id: int = Field(db_pk=True)
+        at: int
+        state: PublishState
+
+        class Meta:
+            is_table = True
+            table_name = "readings"
+            primary_key = ("id", "at")
+
+    before = _snapshot_from_models([Before], "postgres")
+    initial_ops = json.loads(
+        migration_compute_diff(
+            json.dumps({"version": 1, "tables": {}}), json.dumps(before)
+        )
+    )
+    initial = generate_migration_file(initial_ops, tmp_path, "initial").rename(
+        tmp_path / "9999_initial.py"
+    )
+
+    class After(Model):
+        id: int = Field(db_pk=True)
+        at: int
+        state: ExtendedPublishState
+
+        class Meta:
+            is_table = True
+            table_name = "readings"
+            primary_key = ("id", "at")
+
+    class HypertableReading(Model):
+        id: int = Field(db_pk=True)
+        at: int
+        state: ExtendedPublishState
+
+        class Meta:
+            is_table = True
+            table_name = "measurements" if create_hypertable else "readings"
+            hypertable = Hypertable("at", ("id", "at"))
+
+    models: list[type[Model]] = (
+        [After, HypertableReading] if create_hypertable else [HypertableReading]
+    )
+    after = _snapshot_from_models(models, "postgres")
+    ops = json.loads(migration_compute_diff(json.dumps(before), json.dumps(after)))
+    enum_ops = [op for op in ops if op["type"] == "add_enum_value"]
+    enum_name = migration_infer_name(json.dumps(enum_ops))
+    monkeypatch.setattr(cli, "import_models", lambda _: 1)
+    monkeypatch.setattr(
+        cli,
+        "load_config_or_exit",
+        lambda: SimpleNamespace(models=[], migrations_dir=tmp_path, dialect="postgres"),
+    )
+    monkeypatch.setattr("oxyde.codegen.write_stubs", lambda _: None)
+
+    runner = CliRunner()
+    command = ["makemigrations", "--name", "aaa_hypertable"]
+    preview = runner.invoke(cli.app, [*command, "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    assert preview.output.count("Would create migration file") == 2
+    assert f"Migration name: {enum_name}" in preview.output
+    assert "Migration name: aaa_hypertable" in preview.output
+    assert list_migration_files(tmp_path) == [initial]
+
+    first = tmp_path / f"10000_{enum_name}.py"
+    second = tmp_path / "10001_aaa_hypertable.py"
+
+    def get_previous(directory):
+        assert not first.exists(), "The split must pass the second dependency explicitly"
+        return _get_previous_migration(directory)
+
+    monkeypatch.setattr(generator, "_get_previous_migration", get_previous)
+    if fail_second_write:
+
+        def generate(batch, **kwargs):
+            if kwargs["depends_on"] == first.stem:
+                assert first.is_file()
+                raise OSError("simulated second write failure")
+            return generate_migration_file(batch, **kwargs)
+
+        monkeypatch.setattr("oxyde.migrations.generate_migration_file", generate)
+
+    result = runner.invoke(cli.app, command)
+    if fail_second_write:
+        assert result.exit_code == 1
+        assert "simulated second write failure" in result.output
+        assert list_migration_files(tmp_path) == [initial]
+        return
+
+    assert result.exit_code == 0, result.output
+    assert list_migration_files(tmp_path) == [initial, first, second]
+    assert f'depends_on = "{initial.stem}"' in first.read_text()
+    assert f'depends_on = "{first.stem}"' in second.read_text()
+
+    state = SchemaState()
+    for path, transactional in [(initial, True), (first, False), (second, True)]:
+        module = load_migration_module(path)
+        assert module is not None
+        ctx = MigrationContext(mode="execute", schema_state=state)
+        module.upgrade(ctx)
+        assert ctx._should_use_transaction() is transactional
+        if path == first:
+            collect = MigrationContext(mode="collect")
+            module.upgrade(collect)
+            assert collect.get_collected_operations() == enum_ops
+        elif path == second:
+            operation = "create_table" if create_hypertable else "convert_to_hypertable"
+            assert f"ctx.{operation}(" in second.read_text()
+    replayed = replay_migrations(str(tmp_path))
+    assert json.loads(
+        migration_compute_diff(json.dumps(replayed), json.dumps(after))
+    ) == []
+
+
+def test_hypertable_duplicate_index_warns_only_during_extraction(recwarn):
+    class Reading(Model):
+        id: int = Field(db_pk=True)
+        at: int = Field(db_index=True)
+
+        class Meta:
+            is_table = True
+            hypertable = Hypertable("at", ("id", "at"))
+            indexes = [Index(("at",))]
+
+    assert not recwarn
+    with pytest.warns(UserWarning, match="Meta.indexes already contains an index") as warnings:
+        extract_current_schema(dialect="postgres")
+    assert len(warnings) == 1
+
+
+def test_hypertable_unique_expression_keys_and_foreign_keys():
+    class Reading(Model):
+        id: int = Field(db_pk=True)
+        label: str
+        at: int
+
+        class Meta:
+            is_table = True
+            hypertable = Hypertable("at", ("id", "at"))
+            indexes = [Index((Lower("label"), "at"), unique=True, name="label_at")]
+
+    target = _snapshot_from_models([Reading], "postgres")
+    t = target["tables"]["reading"]
+    idx = t["indexes"][0]
+    idx["fields"].pop()
+    idx["where"] = "at > 0"
+    empty = {"tables": {}, "version": 1}
+    with pytest.raises(ValueError, match="unique index label_at"):
+        migration_compute_diff(json.dumps(empty), json.dumps(target))
+    t["indexes"] = []
+    copy = deepcopy(t)
+    copy["name"] = "other"
+    target["tables"]["other"] = copy
+    copy["foreign_keys"] = [
+        {"name": "other_reading", "columns": ["id", "at"], "ref_table": "reading",
+         "ref_columns": ["id", "at"]}
+    ]
+    with pytest.raises(ValueError, match="other_reading"):
+        migration_compute_diff(json.dumps(empty), json.dumps(target))
+
+    # An ordinary table with an eligible FK is created after the referenced table converts.
+    del copy["hypertable"]
+    ordinary = deepcopy(target)
+    del ordinary["tables"]["other"]
+    del ordinary["tables"]["reading"]["hypertable"]
+    ordinary["tables"]["reading"]["primary_key"] = ["id"]
+    ops = json.loads(migration_compute_diff(json.dumps(ordinary), json.dumps(target)))
+    assert [op["type"] for op in ops] == ["alter_primary_key", "convert_to_hypertable", "create_table"]
+
+
+def test_hypertable_authored_helpers_reject_invalid_wire_types():
+    ctx = MigrationContext(mode="collect")
+    with pytest.raises(ValueError, match="boolean"):
+        ctx.set_hypertable_state("reading", {"time_column": "at", "migrate_data": "false"})
+    assert ctx.get_collected_operations() == []

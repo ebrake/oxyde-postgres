@@ -65,6 +65,7 @@ class MigrationContext:
         self._raw_sql_seen = False
         self._sql_statements: list[str] = []
         self._non_transactional_ddl = False
+        self._requires_transaction = False
 
     @property
     def dialect(self) -> str:
@@ -172,6 +173,7 @@ class MigrationContext:
         checks: list[dict[str, Any]] | None = None,
         *,
         primary_key: list[str] | tuple[str, ...] | None = None,
+        hypertable: dict[str, Any] | None = None,
     ) -> None:
         """Create a table.
 
@@ -186,6 +188,7 @@ class MigrationContext:
             "type": "create_table",
             "table": {
                 "name": name,
+                **({"hypertable": hypertable} if hypertable is not None else {}),
                 **(
                     {"primary_key": list(primary_key)}
                     if primary_key is not None
@@ -199,8 +202,8 @@ class MigrationContext:
             },
         }
 
-        if primary_key is not None:
-            if not isinstance(primary_key, (tuple, list)):
+        if primary_key is not None or hypertable is not None:
+            if primary_key is not None and not isinstance(primary_key, (tuple, list)):
                 raise TypeError("primary_key must be a tuple or list of columns")
             from oxyde.migrations.replay import SchemaState
 
@@ -208,6 +211,36 @@ class MigrationContext:
 
         if self._mode == "collect":
             self._operations.append(op)
+        else:
+            self._execute_operation(op)
+
+    def convert_to_hypertable(
+        self, table: str, time_column: str, migrate_data: bool = False
+    ) -> None:
+        """Convert a table with a compatible physical primary key and unique indexes."""
+        op = {
+            "type": "convert_to_hypertable",
+            "table": table,
+            "time_column": time_column,
+            **({"migrate_data": migrate_data} if migrate_data is not False else {}),
+        }
+        self._hypertable_operation(op)
+
+    def set_hypertable_state(
+        self, table: str, definition: dict[str, Any] | None
+    ) -> None:
+        """Record the dimension after hand-written SQL. Emits no SQL."""
+        op = {
+            "type": "set_hypertable_state",
+            "table": table,
+            **({"new": definition} if definition is not None else {}),
+        }
+        self._hypertable_operation(op)
+
+    def _hypertable_operation(self, op: dict[str, Any]) -> None:
+        if self._mode == "collect":
+            # Use native deserialization for authored helpers as well as generated files.
+            self._operations.append(self._get_schema_state().resolve_operation(op))
         else:
             self._execute_operation(op)
 
@@ -561,6 +594,10 @@ class MigrationContext:
         # column_type. Single legacy funnel for the execute path.
         from oxyde.migrations.utils import normalize_op_fields
 
+        if op["type"] == "convert_to_hypertable" or (
+            op["type"] == "create_table" and op["table"].get("hypertable") is not None
+        ):
+            self._requires_transaction = True
         replay_op = op if replay_op is None else replay_op
         op = normalize_op_fields(op)
 
@@ -606,10 +643,9 @@ class MigrationContext:
         if self._db_conn is None:
             raise RuntimeError("Cannot execute SQL: no database connection provided")
 
-        use_transaction = self._should_use_transaction()
-
         tx_id = None
         try:
+            use_transaction = self._should_use_transaction()
             if use_transaction:
                 tx_id = await begin_transaction(self._db_conn.name)
 
@@ -636,9 +672,14 @@ class MigrationContext:
             # Clear collected statements
             self._sql_statements = []
             self._non_transactional_ddl = False
+            self._requires_transaction = False
 
     def _should_use_transaction(self) -> bool:
         if self._non_transactional_ddl:
+            if self._requires_transaction:
+                raise RuntimeError(
+                    "Hypertable changes require an atomic migration. Move ALTER TYPE ADD VALUE to a separate migration."
+                )
             return False
         return True
 

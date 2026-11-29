@@ -195,6 +195,9 @@ fn rename_column_references(state: &mut Snapshot, table: &str, old: &str, new: &
     };
 
     if let Some(def) = state.tables.get_mut(table) {
+        if let Some(dimension) = def.hypertable.as_mut().filter(|d| d.time_column == old) {
+            new.clone_into(&mut dimension.time_column);
+        }
         if let Some(key) = &mut def.primary_key {
             rename_in(key);
         }
@@ -282,15 +285,58 @@ fn apply(
             oxyde_codec::validate_key_columns(new)?;
             if let Some(t) = state.tables.get_mut(table) {
                 t.validate_key(new)?;
+                if let Some(h) = &t.hypertable {
+                    h.validate_primary_key(table, new)?;
+                }
                 t.set_database_key(new.clone());
             }
         }
         MigrationOp::DropPrimaryKey { table, .. } => {
             if let Some(t) = state.tables.get_mut(table) {
+                if let Some(h) = &t.hypertable {
+                    h.validate_primary_key(table, &[])?;
+                }
                 t.set_database_key(Vec::new());
             }
         }
+        MigrationOp::ConvertToHypertable { table, definition } => {
+            let t = state.tables.get(table).ok_or_else(|| {
+                MigrateError::MigrationError(format!(
+                    "hypertable operation targets unknown table {table}"
+                ))
+            })?;
+            if t.hypertable
+                .as_ref()
+                .is_some_and(|d| !d.semantically_eq(definition))
+            {
+                return Err(MigrateError::MigrationError(format!(
+                    "hypertable {table} already has a different dimension"
+                )));
+            }
+            let mut candidate = t.clone();
+            candidate.hypertable = Some(definition.clone());
+            state.validate_hypertable(&candidate)?;
+            for source in state.tables.values().filter(|source| source.name != *table) {
+                for fk in source
+                    .foreign_keys
+                    .iter()
+                    .filter(|fk| fk.ref_table == *table)
+                {
+                    candidate.validate_incoming_fk(source, fk)?;
+                }
+            }
+            state.add_table(candidate);
+        }
+        MigrationOp::SetHypertableState { table, new, .. } => {
+            let t = state.tables.get_mut(table).ok_or_else(|| {
+                MigrateError::MigrationError(format!(
+                    "hypertable operation targets unknown table {table}"
+                ))
+            })?;
+            t.hypertable.clone_from(new);
+        }
         MigrationOp::CreateTable { table } => {
+            state.validate_hypertable(table)?;
             if let Some(key) = table.primary_key.as_ref().filter(|k| !k.is_empty()) {
                 table.validate_key(key)?;
             }
@@ -341,6 +387,9 @@ fn apply(
         } => {
             if let Some(table) = state.tables.get_mut(table) {
                 let old = defer_primary_key.then(|| table.effective_key());
+                if let Some(h) = &table.hypertable {
+                    h.validate_unique_field(&table.name, field)?;
+                }
                 table.fields.push(field.clone());
                 if let Some(key) = old {
                     table.set_database_key(key);
@@ -348,6 +397,15 @@ fn apply(
             }
         }
         MigrationOp::DropColumn { table, field, .. } => {
+            if state
+                .tables
+                .get(table)
+                .is_some_and(|t| t.hypertable.is_some() && t.effective_key().contains(field))
+            {
+                return Err(MigrateError::MigrationError(format!(
+                    "cannot drop hypertable key member {table}.{field} before replacing its primary key"
+                )));
+            }
             let dropped = state.tables.get_mut(table).is_some_and(|def| {
                 let before = def.fields.len();
                 let removed_key = def.effective_key().contains(field);
@@ -423,6 +481,16 @@ fn apply(
                 field.as_ref()
             };
             if let Some(t) = state.tables.get_mut(table) {
+                if t.hypertable.as_ref().is_some_and(|h| h.time_column == name)
+                    && !new.supports_range_dimension()
+                {
+                    return Err(MigrateError::MigrationError(format!(
+                        "invalid type for hypertable dimension {table}.{name}"
+                    )));
+                }
+                if let Some(h) = &t.hypertable {
+                    h.validate_unique_field(table, new)?;
+                }
                 let key = t.effective_key();
                 if let Some(f) = t.fields.iter_mut().find(|f| f.name == name) {
                     if let Some(retained) = retained {
@@ -446,6 +514,9 @@ fn apply(
         }
         MigrationOp::CreateIndex { table, index } => {
             if let Some(table) = state.tables.get_mut(table) {
+                if let Some(h) = &table.hypertable {
+                    h.validate_index(&table.name, index)?;
+                }
                 table.indexes.push(index.clone());
             }
         }
@@ -455,6 +526,11 @@ fn apply(
             }
         }
         MigrationOp::AddForeignKey { table, fk } => {
+            if let (Some(target), Some(source)) =
+                (state.tables.get(&fk.ref_table), state.tables.get(table))
+            {
+                target.validate_incoming_fk(source, fk)?;
+            }
             if let Some(table) = state.tables.get_mut(table) {
                 table.foreign_keys.push(fk.clone());
             }
@@ -486,6 +562,36 @@ mod tests {
 
     fn apply(state: &mut Snapshot, op: Value) {
         apply_operation(state, &serde_json::from_value(op).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn convert_to_hypertable_rejects_unknown_table() {
+        let op = serde_json::from_value(json!({
+            "type": "convert_to_hypertable",
+            "table": "readings",
+            "time_column": "at"
+        }))
+        .unwrap();
+        assert!(matches!(
+            apply_operation(&mut Snapshot::new(), &op),
+            Err(MigrateError::MigrationError(message))
+                if message == "hypertable operation targets unknown table readings"
+        ));
+    }
+
+    #[test]
+    fn set_hypertable_state_rejects_unknown_table() {
+        let op = serde_json::from_value(json!({
+            "type": "set_hypertable_state",
+            "table": "readings",
+            "new": {"time_column": "at"}
+        }))
+        .unwrap();
+        assert!(matches!(
+            apply_operation(&mut Snapshot::new(), &op),
+            Err(MigrateError::MigrationError(message))
+                if message == "hypertable operation targets unknown table readings"
+        ));
     }
 
     #[test]

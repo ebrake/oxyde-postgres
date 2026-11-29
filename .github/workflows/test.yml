@@ -171,4 +171,8 @@ jobs:
           uv run --no-project maturin develop --uv --release -E dev
 
       - name: Run tests
-        run: uv run --no-project pytest python -v
+        run: uv run --no-project pytest python -v -m "not timescale"
+
+      - name: TimescaleDB hypertables on PostgreSQL 18
+        if: matrix.postgres == '18'
+        run: uv run --no-project pytest python -v -m timescale

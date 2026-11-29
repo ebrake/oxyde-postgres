@@ -10,7 +10,9 @@ from typing import Any
 
 from oxyde.migrations.context import MigrationContext
 from oxyde.migrations.utils import (
+    list_migration_files,
     load_migration_module,
+    migration_file_sort_key,
     normalize_field_dict,
     normalize_op_fields,
     op_uses_legacy_fields,
@@ -42,6 +44,7 @@ class SchemaState:
             else SchemaReplay()
         )
         self._legacy: dict[tuple[str, str], dict[str, Any]] = {}
+        self._hypertable_check_pending = False
 
     @property
     def tables(self) -> dict[str, dict[str, Any]]:
@@ -98,6 +101,9 @@ class SchemaState:
             )
             exists = self.get_field(table, column) is not None
         self._replay.apply(json.dumps(normalized))
+        if kind == "set_hypertable_state":
+            self._hypertable_check_pending = True
+
         # Provenance is Python-only and changes only after successful Rust replay.
         if kind == "create_table":
             name = table["name"]
@@ -162,6 +168,25 @@ class SchemaState:
         snapshot: dict[str, Any] = json.loads(self._replay.snapshot_json())
         return snapshot
 
+    def validate_hypertables(self) -> None:
+        """Check hypertable definitions against the replayed schema."""
+        self._replay.validate_hypertables()
+
+    def finish_migration(self, name: str) -> None:
+        """Validate any deferred hypertable state changes at the migration boundary."""
+        if not self._hypertable_check_pending:
+            return
+
+        # A dimension switch can precede the new column and primary key.
+        self._hypertable_check_pending = False
+        try:
+            self.validate_hypertables()
+        except ValueError as err:
+            raise MigrationReplayError(
+                f"{name}: hypertable state after this migration is invalid: {err}. "
+                "Edit this migration file to correct the operation."
+            ) from err
+
     def require_squashable(self) -> None:
         columns: list[tuple[str, str]] = self._replay.retained_sequence_columns()
         if columns:
@@ -208,6 +233,8 @@ def _apply_module_ops(
                 f"{file.name}: operation {i} ({op.get('type', '?')}): {err}. "
                 "Edit this historical migration file to correct the operation."
             ) from err
+
+    state.finish_migration(file.name)
 
 
 def _get_migration_dependency(module: Any) -> str | None:
@@ -260,8 +287,7 @@ def _topological_sort_migrations(
     result: list[Path] = []
 
     while queue:
-        # Sort queue to ensure deterministic order (by migration name)
-        queue.sort()
+        queue.sort(key=lambda name: migration_file_sort_key(modules[name][0]))
         current = queue.pop(0)
         result.append(modules[current][0])
 
@@ -293,7 +319,7 @@ def replay_migrations(migrations_dir: str = "migrations") -> dict[str, Any]:
         Schema snapshot after replaying all migrations
     """
     state = SchemaState()
-    migration_files = sorted(Path(migrations_dir).glob("[0-9]*.py"))
+    migration_files = list_migration_files(migrations_dir)
 
     # Sort migrations by dependencies
     sorted_files = _topological_sort_migrations(migration_files)

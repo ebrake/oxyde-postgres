@@ -38,6 +38,8 @@ pub fn infer_migration_name(ops: &[MigrationOp]) -> String {
         };
     };
     let name = match first {
+        MigrationOp::ConvertToHypertable { table, .. } => format!("convert_{table}_to_hypertable"),
+        MigrationOp::SetHypertableState { table, .. } => format!("alter_{table}_hypertable"),
         MigrationOp::CreateEnumType { name, .. } => format!("create_{name}_enum"),
         MigrationOp::DropEnumType { name, .. } => format!("drop_{name}_enum"),
         MigrationOp::AddEnumValue { name, value, .. } => format!("add_{value}_to_{name}_enum"),

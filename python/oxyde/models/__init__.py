@@ -49,6 +49,7 @@ from .decorators import (  # Keep Index for Meta.indexes, Check for Meta.constra
     Index,
 )
 from .field import Field, OxydeFieldInfo
+from .metadata import Hypertable
 from .registry import (
     clear_registry,
     iter_tables,
@@ -74,6 +75,7 @@ __all__ = [
     "Field",
     "OxydeFieldInfo",
     "Index",
+    "Hypertable",
     "Check",
     "register_table",
     "unregister_table",

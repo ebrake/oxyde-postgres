@@ -12,16 +12,22 @@ PostgreSQL server do not collide.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
 
-from oxyde import AsyncDatabase, Coalesce, Field, Index, Lower, Model, disconnect_all
+from oxyde import AsyncDatabase, Coalesce, Field, Hypertable, Index, Lower, Model, disconnect_all
 from oxyde.core.wrapper import ForeignKeyViolationError
 from oxyde.db.schema import create_tables
-from oxyde.exceptions import FieldLookupError, UniqueViolationError
+from oxyde.exceptions import (
+    FieldLookupError,
+    ManagerError,
+    NotFoundError,
+    UniqueViolationError,
+)
 from oxyde.migrations import (
     apply_migrations,
     extract_current_schema,
@@ -1989,6 +1995,176 @@ async def test_composite_fk_join_and_reverse_prefetch(empty_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scalar_identity", [True, False], ids=["scalar-id", "natural-key"]
+)
+async def test_composite_instance_methods_match_full_key(empty_db, scalar_identity):
+    db, _ = empty_db
+
+    class Reading(Model):
+        id: int = Field(db_pk=scalar_identity, db_column="sensor_id")
+        segment: int = Field(default=0, db_column="segment_id")
+        value: int
+
+        class Meta:
+            is_table = True
+            table_name = "composite_readings"
+            primary_key = ("id", "segment")
+
+    await create_tables(db)
+    await Reading.objects.create(id=5, segment=1, value=10, client=db)
+    await Reading.objects.create(id=5, segment=2, value=20, client=db)
+    reading = await Reading.objects.get(id=5, segment=2, client=db)
+
+    partial = await (
+        Reading.objects.filter(id=5, segment=2).select("id", "value").get(client=db)
+    )
+    for method in (partial.save, partial.refresh, partial.delete):
+        with pytest.raises(ManagerError, match="all primary key values"):
+            await method(client=db)
+
+    reading.value = 25
+    await reading.save(client=db, update_fields=["value"])
+    rows = await Reading.objects.order_by("segment").all(client=db)
+    assert [(row.segment, row.value) for row in rows] == [(1, 10), (2, 25)]
+
+    await Reading.objects.filter(id=5, segment=2).update(value=30, client=db)
+    refreshed = await reading.refresh(client=db)
+    assert refreshed.value == 30
+
+    assert await reading.delete(client=db) == 1
+    remaining = await Reading.objects.get(id=5, client=db)
+    assert (remaining.segment, remaining.value) == (1, 10)
+    with pytest.raises(NotFoundError, match="id=5, segment=2"):
+        await reading.refresh(client=db)
+    if scalar_identity:
+        with pytest.raises(NotFoundError, match="id=5, segment=2"):
+            await reading.save(client=db)
+
+
+@pytest.mark.asyncio
+async def test_composite_save_tracks_inserted_and_loaded_instances(empty_db):
+    db, _ = empty_db
+
+    class Reading(Model):
+        id: int
+        segment: int
+        value: int
+
+        class Meta:
+            is_table = True
+            primary_key = ("id", "segment")
+
+    await create_tables(db)
+    first = await Reading.objects.create(id=5, segment=1, value=10, client=db)
+    second = Reading(id=5, segment=2, value=25)
+    assert await second.save(client=db) is second
+    assert second.model_fields_set == {"id", "segment", "value"}
+    assert second.model_dump() == {"id": 5, "segment": 2, "value": 25}
+    second.value = 26
+    await second.save(client=db)
+
+    with pytest.raises(UniqueViolationError):
+        await Reading(id=5, segment=2, value=999).save(client=db)
+    for deep in (False, True):
+        with pytest.raises(UniqueViolationError):
+            await second.model_copy(update={"value": 999}, deep=deep).save(client=db)
+
+    fetched = await Reading.objects.get(id=5, segment=2, client=db)
+    assert fetched.value == 26
+    fetched.value = 27
+    await fetched.save(client=db)
+    rows = await Reading.objects.order_by("segment").all(client=db)
+    assert [(row.segment, row.value) for row in rows] == [(1, 10), (2, 27)]
+
+    await fetched.delete(client=db)
+    fetched.value = 28
+    await fetched.save(client=db)
+    assert (await Reading.objects.get(id=5, segment=2, client=db)).value == 28
+
+    (third,) = await Reading.objects.bulk_create(
+        [Reading(id=5, segment=3, value=30)], client=db
+    )
+    first.value = 11
+    await first.save(client=db)
+    third.value = 31
+    await third.save(client=db)
+    values = await (
+        Reading.objects.order_by("segment").values_list("value", flat=True).all(client=db)
+    )
+    assert values == [11, 28, 31]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unique_id", [True, False], ids=["unique-id", "shared-id"])
+async def test_composite_default_key_save_upserts_by_full_key(empty_db, unique_id):
+    db, _ = empty_db
+
+    class Reading(Model):
+        id: int = Field(default=5, db_pk=True, db_unique=unique_id, db_column="sensor_id")
+        segment: int = Field(db_column="segment_id")
+        value: int
+
+        class Meta:
+            is_table = True
+            table_name = "default_key_readings"
+            primary_key = ("id", "segment")
+
+    await execute_raw(
+        "CREATE TABLE default_key_readings (sensor_id bigint DEFAULT 5, "
+        "segment_id bigint, value bigint NOT NULL, PRIMARY KEY (sensor_id, segment_id))",
+        client=db,
+    )
+    if unique_id:
+        await execute_raw(
+            "ALTER TABLE default_key_readings ADD UNIQUE (sensor_id)", client=db
+        )
+    await Reading.objects.create(id=5, segment=1, value=10, client=db)
+    if unique_id:
+        for update_fields in (["value"], []):
+            with pytest.raises(UniqueViolationError):
+                await Reading(segment=2, value=25).save(
+                    client=db, update_fields=update_fields
+                )
+        assert (await Reading.objects.get(id=5, segment=1, client=db)).value == 10
+        assert not await Reading.objects.filter(id=5, segment=2).exists(client=db)
+        await Reading.objects.filter(id=5, segment=1).delete(client=db)
+
+    await Reading(segment=2, value=20).save(client=db)
+    await Reading(segment=2, value=25).save(client=db, update_fields=["value"])
+    await Reading(segment=2, value=999).save(client=db, update_fields=[])
+    assert (await Reading.objects.get(id=5, segment=2, client=db)).value == 25
+    if not unique_id:
+        assert (await Reading.objects.get(id=5, segment=1, client=db)).value == 10
+
+
+@pytest.mark.asyncio
+async def test_composite_refresh_accepts_client_key_field(empty_db):
+    db, _ = empty_db
+
+    class Reading(Model):
+        id: int
+        client: str
+        value: int
+
+        class Meta:
+            is_table = True
+            primary_key = ("id", "client")
+
+    await create_tables(db)
+    await Reading(id=5, client="one", value=10).save(client=db)
+    await Reading(id=5, client="two", value=20).save(client=db)
+    reading = Reading(id=5, client="two", value=0)
+    assert await reading.refresh(client=db) is reading
+    assert reading.value == 20
+    reading.value = 25
+    await reading.save(client=db, update_fields=["value"])
+    assert (await Reading.objects.filter(id=5, client="two").get(client=db)).value == 25
+    assert await reading.delete(client=db) == 1
+    assert (await Reading.objects.filter(id=5, client="one").get(client=db)).value == 10
+
+
+@pytest.mark.asyncio
 @pytest.mark.requires_pg19
 async def test_composite_get_or_create_atomic(empty_db):
     db, _ = empty_db
@@ -2060,6 +2236,228 @@ def test_key_catalog_lookup_uses_relation_oid_and_handles_name_collisions(
             "SELECT conname FROM pg_constraint WHERE conrelid='archive'::regclass AND contype='p'"
         )
         assert cur.fetchone() == ("events_pkey",)
+
+
+@pytest_asyncio.fixture
+async def timescale_db(timescale_database_url):
+    db = AsyncDatabase(timescale_database_url, name="timescale", overwrite=True)
+    await db.connect()
+    clear_registry()
+    try:
+        yield db
+    finally:
+        clear_registry()
+        await disconnect_all()
+
+
+@pytest.mark.timescale
+@pytest.mark.asyncio
+async def test_hypertable_create_convert_squash(timescale_db, new_timescale_database, tmp_path):
+    from oxyde.migrations.squash import squash_migrations
+
+    class Ordinary(Model):
+        id: int | None = Field(None, db_pk=True)
+        at: datetime
+
+        class Meta:
+            is_table = True
+            table_name = "readings"
+
+    class Partitioned(Model):
+        id: int | None = Field(None, db_pk=True)
+        at: datetime
+
+        class Meta:
+            is_table = True
+            table_name = "readings"
+            hypertable = Hypertable("at", primary_key=("id", "at"), migrate_data=True)
+
+    db = timescale_db
+    _write_migration(tmp_path, [], [Ordinary], "postgres", "initial")
+    await apply_migrations(str(tmp_path), db.name)
+    await execute_raw("INSERT INTO readings(at) VALUES ('2024-01-01')", client=db)
+    _write_migration(tmp_path, [Ordinary], [Partitioned], "postgres", "convert")
+    await apply_migrations(str(tmp_path), db.name)
+    assert await execute_raw("SELECT id FROM readings", client=db) == [{"id": 1}]
+    dimensions = "SELECT column_name::text AS col FROM timescaledb_information.dimensions WHERE hypertable_name = 'readings'"
+    assert await execute_raw(dimensions, client=db) == [{"col": "at"}]
+    default_indexes = (
+        "SELECT count(*)::int AS n FROM pg_indexes "
+        "WHERE tablename = 'readings' AND indexdef LIKE '%(at DESC)%'"
+    )
+    assert await execute_raw(default_indexes, client=db) == [{"n": 0}]
+    with pytest.raises(RuntimeError, match="Irreversible hypertable conversion"):
+        await rollback_migrations(1, str(tmp_path), db.name)
+
+    squash_migrations(tmp_path)
+    fresh = AsyncDatabase(new_timescale_database(), name="squashed", overwrite=True)
+    await fresh.connect()
+    await apply_migrations(str(tmp_path), fresh.name)
+    assert await execute_raw(dimensions, client=fresh) == [{"col": "at"}]
+    assert await execute_raw(default_indexes, client=fresh) == [{"n": 0}]
+    await rollback_migrations(1, str(tmp_path), fresh.name)
+    assert not await _table_exists(fresh.name, "readings", "postgres")
+
+
+@pytest.mark.timescale
+@pytest.mark.asyncio
+async def test_hypertable_add_declared_time_index(timescale_db, tmp_path):
+    class Reading(Model):
+        id: int | None = Field(None, db_pk=True)
+        at: datetime
+
+        class Meta:
+            is_table = True
+            table_name = "readings"
+            hypertable = Hypertable("at", primary_key=("id", "at"))
+
+    class IndexedReading(Model):
+        id: int | None = Field(None, db_pk=True)
+        at: datetime = Field(db_index=True)
+
+        class Meta:
+            is_table = True
+            table_name = "readings"
+            hypertable = Hypertable("at", primary_key=("id", "at"))
+
+    db = timescale_db
+    _write_migration(tmp_path, [], [Reading], "postgres", "initial")
+    await apply_migrations(str(tmp_path), db.name)
+    _write_migration(tmp_path, [Reading], [IndexedReading], "postgres", "index_time")
+    await apply_migrations(str(tmp_path), db.name)
+
+    assert await execute_raw(
+        "SELECT count(*)::int AS n FROM pg_indexes "
+        "WHERE tablename = 'readings' AND indexname = 'readings_at_idx'",
+        client=db,
+    ) == [{"n": 1}]
+
+
+@pytest.mark.timescale
+@pytest.mark.asyncio
+async def test_hypertable_atomic_ten_table_conversion(timescale_db, tmp_path):
+    import json
+    from oxyde.core import migration_compute_diff
+    from oxyde.migrations.executor import get_applied_migrations
+
+    db = timescale_db
+    tables = {}
+    for i in range(10):
+        table = f"sample_{i}"
+        tables[table] = {
+            "name": table,
+            "fields": [
+                {"name": c, "column_type": {"kind": "big_integer"}, "primary_key": c == "id",
+                 "nullable": False, "unique": False} for c in ("id", "at")
+            ],
+            "indexes": [],
+        }
+    old = {"version": 1, "tables": tables}
+    def write(before, after, name):
+        ops = json.loads(migration_compute_diff(json.dumps(before), json.dumps(after)))
+        return generate_migration_file(ops, migrations_dir=tmp_path, name=name)
+
+    initial = write({"version": 1, "tables": {}}, old, "initial")
+    await apply_migrations(str(tmp_path), db.name)
+    for table in tables:
+        await execute_raw(f"INSERT INTO {table}(at) VALUES (100)", client=db)
+    target = {"version": 1, "tables": {
+        t: {**definition, "primary_key": ["id", "at"],
+            "hypertable": {"time_column": "at", "migrate_data": t != "sample_9"}}
+        for t, definition in tables.items()
+    }}
+    migration = write(old, target, "partition")
+    with pytest.raises(Exception, match="not empty"):
+        await apply_migrations(str(tmp_path), db.name)
+    assert await get_applied_migrations(db.name) == [initial.stem]
+    rows = await execute_raw(
+        "SELECT pg_get_constraintdef(oid) AS pk FROM pg_constraint WHERE contype = 'p' AND conname LIKE 'sample_%_pkey'", client=db
+    )
+    assert len(rows) == 10 and all(r["pk"] == "PRIMARY KEY (id)" for r in rows)
+    assert await execute_raw("SELECT id, at FROM sample_0", client=db) == [{"id": 1, "at": 100}]
+
+    # Retrying the same migration after emptying the one non-migrating table succeeds.
+    await execute_raw("DELETE FROM sample_9", client=db)
+    assert await apply_migrations(str(tmp_path), db.name) == [migration.stem]
+    assert await execute_raw(
+        "SELECT count(*)::int AS n FROM timescaledb_information.dimensions WHERE column_name = 'at'", client=db
+    ) == [{"n": 10}]
+    assert await execute_raw("SELECT at FROM sample_0", client=db) == [{"at": 100}]
+
+
+@pytest.mark.timescale
+def test_hypertable_live_catalog_checks_and_retry(timescale_database_url):
+    from contextlib import closing
+    import json
+    import psycopg2
+    from oxyde.core import migration_to_sql
+
+    table = 'read"ings$$'
+    sql_name = '"read""ings$$"'
+    def render(column):
+        return migration_to_sql(json.dumps([{"type": "convert_to_hypertable", "table": table, "time_column": column}]), "postgres")[0]
+
+    with closing(psycopg2.connect(timescale_database_url)) as conn:
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS timescaledb")
+            cur.execute("CREATE SCHEMA telemetry")
+            cur.execute(f"CREATE TABLE public.{sql_name} (id integer primary key)")
+            cur.execute("SET search_path = telemetry, pg_catalog")
+            cur.execute(f"CREATE TABLE {sql_name} (id int, at int, primary key(id, at), unique(at))")
+            cur.execute(f"CREATE TABLE incoming (at int REFERENCES {sql_name}(at))")
+            cur.execute(f"CREATE UNIQUE INDEX bad_unique ON {sql_name}(id)")
+            with pytest.raises(psycopg2.Error, match="unique index"):
+                cur.execute(render("at"))
+            cur.execute("DROP INDEX bad_unique")
+            cur.execute(render("at"))
+            cur.execute(f"INSERT INTO {sql_name} VALUES (1, 10)")
+            cur.execute("INSERT INTO incoming VALUES (10)")
+            with pytest.raises(psycopg2.IntegrityError):
+                cur.execute("INSERT INTO incoming VALUES (20)")
+            cur.execute(render("at"))
+            with pytest.raises(psycopg2.Error, match="expected one time dimension"):
+                cur.execute(render("id"))
+            cur.execute("SELECT hypertable_schema FROM timescaledb_information.hypertables WHERE hypertable_name = %s", (table,))
+            assert cur.fetchall() == [("telemetry",)]
+
+            cur.execute("CREATE TABLE multidim (id int, at int, PRIMARY KEY(id, at))")
+            cur.execute("SELECT public.create_hypertable('multidim', public.by_range('at'))")
+            cur.execute("SELECT public.add_dimension('multidim', public.by_hash('id', 2))")
+            statement = migration_to_sql(json.dumps([{
+                "type": "convert_to_hypertable", "table": "multidim", "time_column": "at"
+            }]), "postgres")[0]
+            with pytest.raises(psycopg2.Error, match="expected one time dimension"):
+                cur.execute(statement)
+
+
+
+@pytest.mark.timescale
+@pytest.mark.asyncio
+async def test_create_tables_rolls_back_hypertable_batch(timescale_db):
+    class Early(Model):
+        at: int = Field(db_pk=True)
+
+        class Meta:
+            is_table = True
+            table_name = "aaa_early"
+            hypertable = Hypertable("at")
+
+    class Occupied(Model):
+        at: int = Field(db_pk=True)
+
+        class Meta:
+            is_table = True
+            table_name = "zzz_existing"
+
+    db = timescale_db
+    await execute_raw("CREATE TABLE zzz_existing (value text)", client=db)
+    with pytest.raises(Exception, match="already exists"):
+        await create_tables(db)
+    assert not await _table_exists(db.name, "aaa_early", "postgres")
+    await execute_raw("DROP TABLE zzz_existing", client=db)
+    await create_tables(db)
+    assert await execute_raw("SELECT count(*)::int AS n FROM timescaledb_information.hypertables WHERE hypertable_name = 'aaa_early'", client=db) == [{"n": 1}]
 
 
 @pytest.mark.asyncio
