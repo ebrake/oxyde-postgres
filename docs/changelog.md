@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 — Query performance and raw SQL validation
 
 ### IN filters and many-to-many prefetch
 
