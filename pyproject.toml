@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "oxyde-postgres"
-version = "0.6.0"
+version = "0.6.1"
 description = "Type-safe asynchronous ORM for PostgreSQL 18+ with a Rust core"
 readme = "README.md"
 license = "MIT"
