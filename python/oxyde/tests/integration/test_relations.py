@@ -6,7 +6,7 @@ import pytest
 from oxyde import Field, Model, execute_raw
 from oxyde.models.registry import register_table
 
-from .conftest import Author, Post, RenamedChild, RenamedParent
+from .conftest import Author, Post, RenamedChild, RenamedParent, Tag
 
 
 class ArrayKeyParent(Model):
@@ -151,3 +151,45 @@ class TestPrefetch:
 
         quantum = posts[2]
         assert {t.name for t in quantum.tags} == {"SQL"}
+
+
+class RequiredPost(Model):
+    id: int = Field(db_pk=True)
+    tags: list[Tag] = Field(db_m2m=True, db_through="RequiredPostTag")
+
+    class Meta:
+        is_table = True
+        table_name = "posts"
+
+
+class RequiredPostTag(Model):
+    id: int = Field(db_pk=True)
+    article: RequiredPost = Field(db_column="post_id")
+    label: Tag = Field(db_column="tag_id")
+
+    class Meta:
+        is_table = True
+        table_name = "post_tags"
+
+
+@pytest.mark.asyncio
+async def test_prefetch_required_foreign_keys_projects_stored_columns(db, monkeypatch):
+    for model in (Tag, RequiredPost, RequiredPostTag):
+        register_table(model, overwrite=True)
+    await execute_raw("INSERT INTO post_tags (post_id, tag_id) VALUES (1, 1)", client=db)
+    link_queries = []
+    execute_rows = db.execute_rows
+
+    async def capture(ir):
+        if ir["table"] == "post_tags":
+            link_queries.append(ir["cols"])
+        return await execute_rows(ir)
+
+    monkeypatch.setattr(db, "execute_rows", capture)
+    posts = await RequiredPost.objects.prefetch("tags").order_by("id").all(client=db)
+    assert link_queries == [["post_id", "tag_id"]]
+    first_ids = [tag.id for tag in posts[0].tags]
+    assert len(first_ids) == 3 and first_ids.count(1) == 2 and 2 in first_ids
+    shared = posts[1].tags[0]
+    assert all(tag is shared for tag in posts[0].tags if tag.id == shared.id)
+    assert posts[-1].tags == []

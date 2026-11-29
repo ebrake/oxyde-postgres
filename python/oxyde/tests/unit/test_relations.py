@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import model_validator
 
 from oxyde import Field, Model
 from oxyde.models.registry import registered_tables
@@ -713,6 +714,8 @@ class TestM2MPrefetchExecution:
             class Meta:
                 is_table = True
 
+        validated = []
+
         class PostTag(Model):
             """Through model with proper FK fields (optional for validation)."""
 
@@ -721,27 +724,43 @@ class TestM2MPrefetchExecution:
             post: Post | None = Field(default=None, db_on_delete="CASCADE")
             tag: Tag | None = Field(default=None, db_on_delete="CASCADE")
 
+            @model_validator(mode="after")
+            def record_link(self):
+                validated.append(self.id)
+                return self
+
             class Meta:
                 is_table = True
 
         registered_tables()
 
         # Responses: 1) main posts, 2) through table links, 3) target tags
-        post_rows = [(["id", "title"], [[1, "Post 1"], [2, "Post 2"]])]
-        # Through table returns FK column values (post_id, tag_id)
-        link_rows = [
-            (["id", "post_id", "tag_id"], [[1, 1, 20], [2, 1, 10], [3, 2, 20]])
-        ]
-        tag_rows = [(["id", "name"], [[10, "python"], [20, "rust"]])]
+        post_rows = [(["id", "title"], [[1, "Post 1"], [2, "Post 2"], [3, "Post 3"]])]
+        link_rows = [(["id", "post_id", "tag_id"], [
+            [1, 1, 20], [2, 1, 10], [3, 2, 20], [4, 1, 20],
+            [5, 1, None], [6, None, 30], [7, 2, 40],
+        ])]
+        tag_rows = [(["id", "name"], [[10, "python"], [20, "rust"], [30, "sql"]])]
 
-        stub = StubExecuteClient(post_rows + link_rows + tag_rows)
+        from oxyde.queries._result_set import MsgpackResultSet
+
+        class NativeClient(StubExecuteClient):
+            async def execute_rows(self, ir):
+                self.calls.append(ir)
+                return MsgpackResultSet(self.payloads.pop(0))
+
+        stub = NativeClient(post_rows + link_rows + tag_rows)
         posts = await Post.objects.prefetch("tags").fetch_models(stub)
 
-        assert stub.calls[2]["filter_tree"]["value"] == [20, 10]
+        assert validated == [1, 2, 3, 4, 5, 6, 7]
+        assert len(stub.calls) == 3
+        assert stub.calls[2]["filter_tree"]["value"] == [20, 10, 30, 40]
         assert {post.id: [tag.name for tag in post.tags] for post in posts} == {
-            1: ["rust", "python"],
+            1: ["rust", "python", "rust"],
             2: ["rust"],
+            3: [],
         }
+        assert posts[0].tags[0] is posts[0].tags[2] is posts[1].tags[0]
 
 
 class TestNestedJoinHydration:

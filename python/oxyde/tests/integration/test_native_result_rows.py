@@ -471,3 +471,36 @@ async def test_raw_result_rows_keep_wire_fallbacks_and_duplicate_keys(db):
     assert native.relation("missing") is None
     with pytest.raises(ValueError, match="requires a SELECT or Raw operation"):
         await db.execute_rows(build_delete_ir(table="all_types"))
+
+
+@pytest.mark.asyncio
+async def test_raw_rows_preserve_wire_types_and_duplicate_labels(db):
+    sql = """
+        SELECT '12345678-1234-5678-9abc-def012345678'::uuid AS u,
+               1.2300::numeric AS n, '2026-01-02 03:04:05+02'::timestamptz AS t,
+               interval '2.5 seconds' AS duration, ARRAY[1, NULL] AS a,
+               '{"key":[null,true]}'::jsonb AS j, decode('ff', 'hex') AS b,
+               NULL::text AS empty, 1 AS repeated, 2 AS repeated
+    """
+    expected = [{
+        "u": "12345678-1234-5678-9abc-def012345678",
+        "n": "1.2300",
+        "t": "2026-01-02T01:04:05+00:00",
+        "duration": None,
+        "a": [1, None],
+        "j": {"key": [None, True]},
+        "b": b"\xff",
+        "empty": None,
+        "repeated": 2,
+    }]
+    async with AsyncTransaction(db) as tx:
+        for client in (db, tx):
+            assert_typed_equal(await execute_raw(sql, client=client), expected)
+            assert await execute_raw(sql + " WHERE false", client=client) == []
+
+        count_sql = "SELECT count(*) AS n FROM raw_write"
+        assert await execute_raw("CREATE TEMP TABLE raw_write (id int)", client=tx) == []
+        assert await execute_raw("INSERT INTO raw_write VALUES (1)", client=tx) == []
+        assert await execute_raw(count_sql, client=tx) == [{"n": 1}]
+        assert await execute_raw("DELETE FROM raw_write RETURNING id", client=tx) == [{"id": 1}]
+        assert await execute_raw(count_sql, client=tx) == [{"n": 0}]

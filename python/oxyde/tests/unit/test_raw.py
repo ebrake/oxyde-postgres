@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from typing import Any
 
 import msgpack
@@ -11,6 +12,7 @@ import pytest
 from oxyde.db.registry import _CONNECTIONS
 from oxyde.db.transaction import _ACTIVE_TRANSACTIONS
 from oxyde.exceptions import ManagerError
+from oxyde.queries._result_set import MsgpackResultSet
 from oxyde.queries.raw import execute_raw
 
 
@@ -306,3 +308,107 @@ class TestExecuteRawEdgeCases:
         await execute_raw("", client=stub)
 
         assert stub.calls[0]["sql"] == ""
+
+
+class SelectRowsClient:
+    def __init__(self, response: bytes | Exception):
+        self.response = response
+        self.execute_calls = []
+        self.rows_calls = []
+
+    async def execute(self, ir):
+        self.execute_calls.append(ir)
+        if isinstance(self.response, Exception):
+            raise self.response
+        return self.response
+
+    async def execute_rows(self, ir):
+        self.rows_calls.append(ir)
+        assert ir["op"] == "select"
+        return MsgpackResultSet([])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sql", "params", "payload", "expected"),
+    [
+        ("SELECT $1 AS id", [7], [{"id": 7}, {"legacy": 8}], [{"id": 7}, {"legacy": 8}]),
+        ("CREATE TABLE items (id int)", [], ([], []), []),
+        ("INSERT INTO items VALUES ($1)", [7], ([], []), []),
+        ("DELETE FROM items WHERE id = $1 RETURNING id", [7], (["id"], [[7]]), [{"id": 7}]),
+    ],
+)
+async def test_raw_uses_execute_once(sql, params, payload, expected):
+    client = SelectRowsClient(msgpack.packb(payload))
+    assert await execute_raw(sql, params, client=client) == expected
+    assert client.execute_calls == [
+        {"proto": 1, "op": "raw", "table": "", "sql": sql, "params": params}
+    ]
+    assert client.rows_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ([], []),
+        (([], [[]]), [{}]),
+        ((["x", "x"], [[1, 2]], {}), [{"x": 2}]),
+        (([], [], None, None), []),
+        ((["day", "n"], [["2026-01-02", 7]], None, ["date", None]),
+         [{"day": date(2026, 1, 2), "n": 7}]),
+    ],
+)
+async def test_raw_accepts_wire_envelopes(payload, expected):
+    client = SelectRowsClient(msgpack.packb(payload))
+    assert await execute_raw("SELECT 1", client=client) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(None, id="nil"),
+        pytest.param(0, id="scalar"),
+        pytest.param({"id": 1}, id="bare-map"),
+        pytest.param([{"id": 1}, []], id="mixed-legacy-rows"),
+        pytest.param([{"id": 1}, {2: "value"}], id="non-string-legacy-key"),
+        pytest.param([["id"]], id="missing-rows"),
+        pytest.param([["id"], [], None, None, None], id="extra-slot"),
+        pytest.param([[1], []], id="non-string-column"),
+        pytest.param([["id"], {}], id="rows-map"),
+        pytest.param([["id"], [{"id": 1}]], id="row-map"),
+        pytest.param([["id"], [[1], []]], id="short-row"),
+        pytest.param([["id"], [[1, 2]]], id="long-row"),
+        pytest.param([["id"], [], 5], id="invalid-relations"),
+        pytest.param([["id"], [], None, "uuid"], id="kinds-string"),
+        pytest.param([["id"], [], None, []], id="kinds-width"),
+        pytest.param([["id"], [], None, ["unknown"]], id="unknown-kind"),
+        pytest.param([["id"], [], None, [[]]], id="non-string-kind"),
+    ],
+)
+async def test_raw_rejects_malformed_write_response_once(payload):
+    client = SelectRowsClient(msgpack.packb(payload))
+    sql = "DELETE FROM items WHERE id = $1 RETURNING id"
+    with pytest.raises(ValueError, match=r"^Invalid raw SQL result envelope$"):
+        await execute_raw(sql, [7], client=client)
+    assert client.execute_calls == [
+        {"proto": 1, "op": "raw", "table": "", "sql": sql, "params": [7]}
+    ]
+    assert client.rows_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [RuntimeError("write failed"), b"\xc1"])
+async def test_failed_write_is_executed_once(response):
+    client = SelectRowsClient(response)
+    sql = "DELETE FROM items RETURNING id"
+    error = RuntimeError if isinstance(response, RuntimeError) else msgpack.FormatError
+    with pytest.raises(error) as caught:
+        await execute_raw(sql, client=client)
+    if isinstance(response, RuntimeError):
+        assert caught.value is response
+    assert client.execute_calls == [
+        {"proto": 1, "op": "raw", "table": "", "sql": sql, "params": []}
+    ]
+    assert client.rows_calls == []

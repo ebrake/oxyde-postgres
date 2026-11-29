@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Protocol
 
 from oxyde._msgpack import msgpack
-from oxyde.queries._result_types import convert_column, convert_rows
+from oxyde.queries._result_types import _RESULT_KINDS, convert_column, convert_rows
 
 if TYPE_CHECKING:
     from oxyde.queries.base import SupportsExecute
@@ -44,10 +44,37 @@ def _unpack_result(
     return columns, rows, relations, kinds
 
 
+def _valid_raw_envelope(data: Any, *, columnar: bool) -> bool:
+    if not columnar:
+        return isinstance(data, list) and all(
+            isinstance(row, dict) and all(isinstance(key, str) for key in row)
+            for row in data
+        )
+
+    columns, rows = data[:2]
+    width = len(columns)
+    if not isinstance(rows, list) or not all(
+        isinstance(row, list) and len(row) == width for row in rows
+    ):
+        return False
+    if len(data) >= 3 and data[2] is not None and not isinstance(data[2], dict):
+        return False
+    if len(data) < 4 or data[3] is None:
+        return True
+    kinds = data[3]
+    return (
+        isinstance(kinds, list)
+        and len(kinds) == width
+        and all(k is None or (isinstance(k, str) and k in _RESULT_KINDS) for k in kinds)
+    )
+
+
 class MsgpackResultSet:
-    def __init__(self, data: Any) -> None:
+    def __init__(self, data: Any, *, strict_raw: bool = False) -> None:
         self.legacy_rows: list[dict[str, Any]] | None = None
         result = _unpack_result(data)
+        if strict_raw and not _valid_raw_envelope(data, columnar=result is not None):
+            raise ValueError("Invalid raw SQL result envelope")
         if result is None:
             # Legacy dict payloads can have different keys on each row.
             self.legacy_rows = data if isinstance(data, list) else []
@@ -134,7 +161,14 @@ async def fetch_result(client: SupportsExecute, ir: dict[str, Any]) -> ResultSet
     if callable(execute_rows):
         result: ResultSet = await execute_rows(ir)
         return result
+    return await fetch_msgpack_result(client, ir)
+
+
+async def fetch_msgpack_result(
+    client: SupportsExecute, ir: dict[str, Any], *, strict_raw: bool = False
+) -> MsgpackResultSet:
     # Deduplicated relations can have non-string primary keys.
     return MsgpackResultSet(
-        msgpack.unpackb(await client.execute(ir), raw=False, strict_map_key=False)
+        msgpack.unpackb(await client.execute(ir), raw=False, strict_map_key=False),
+        strict_raw=strict_raw,
     )

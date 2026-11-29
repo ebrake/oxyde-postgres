@@ -7,19 +7,24 @@ Model.model_config - no sanitization needed.
 
 from __future__ import annotations
 
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Coroutine, Iterable, Mapping, Sequence
+from functools import cache
 from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar
+from uuid import UUID
+
+from pydantic import AliasChoices, AliasPath, TypeAdapter
 
 from oxyde._msgpack import msgpack
 from oxyde.core import ir
 from oxyde.exceptions import FieldLookupError, MultipleObjectsReturned, NotFoundError
 from oxyde.models.db_schema import _validate_db_row, _validate_db_rows
 from oxyde.models.registry import registered_tables
-from oxyde.models.utils import _AggregateFieldsSet, _LoadedFieldsSet
+from oxyde.models.utils import _AggregateFieldsSet, _LoadedFieldsSet, _unwrap_optional
 from oxyde.queries._result_set import (
     MsgpackResultSet,
     RelationResult,
     ResultSet,
+    _supports_execute_rows,
     fetch_result,
 )
 from oxyde.queries.base import (
@@ -37,6 +42,74 @@ if TYPE_CHECKING:
 
 
 TModel = TypeVar("TModel", bound="Model")
+
+
+@cache
+def _link_adapter(source: Any, target: Any) -> TypeAdapter:
+    return TypeAdapter(list[tuple[source, target]])
+
+
+def _plain_link_adapter(
+    through: type[Model], source: str, target: str, client: SupportsExecute
+) -> TypeAdapter | None:
+    """Recognize a plain pair of stored keys and an optional integer primary key.
+
+    Application-defined hydration stays on the model path. For older clients
+    the adapter also converts wire values (e.g. UUID strings) before grouping.
+    """
+    from oxyde.models.base import Model
+
+    meta = through._db_meta
+    relations = {meta.fk_links[col][0] for col in (source, target)}
+    fields = through.model_fields
+    expected = relations | {source, target}
+    if meta.pk_field:
+        expected.add(meta.pk_field)
+        if meta.field_metadata[meta.pk_field].python_type is not int:
+            return None
+    if (
+        through.__bases__ != (Model,)
+        or fields.keys() != expected
+        or through.model_config != Model.model_config
+        or through.__pydantic_decorators__ != Model.__pydantic_decorators__
+        or through.__pydantic_custom_init__
+        or through.__pydantic_post_init__
+        or any(
+            name in vars(through)
+            for name in (
+                "__new__",
+                "__getattribute__",
+                "__getattr__",
+                "__get_pydantic_core_schema__",
+            )
+        )
+    ):
+        return None
+    for name, field in fields.items():
+        if field.validation_alias is not None:
+            link = meta.fk_links.get(name)
+            if (
+                link is None
+                or name != link[1]
+                or field.validation_alias
+                != AliasChoices(name, AliasPath(link[0], link[2]))
+            ):
+                return None
+        if (
+            field.metadata
+            or field.alias
+            or field.default_factory
+            or (not field.is_required() and field.default is not None)
+        ):
+            return None
+    if not _supports_execute_rows(client) and not any(
+        fields[name].is_required() for name in relations
+    ):
+        return None
+    types: tuple[Any, Any] = (fields[source].annotation, fields[target].annotation)
+    if any(_unwrap_optional(t)[0] not in (int, str, UUID) for t in types):
+        return None
+    return _link_adapter(*types)
 
 
 def _remap_columns(columns: list[str], model_class: type[Model]) -> list[str]:
@@ -753,16 +826,30 @@ class ExecutionMixin(Generic[TModel]):
         # Query through table for links
         # Use synthetic FK column names (e.g., "post_id", "tag_id") not relation names
         filter_kwargs = {f"{source_fk_column}__in": unique_ids}
-        links = await through_model.objects.filter(**filter_kwargs).all(client=client)
+        link_query = through_model.objects.filter(**filter_kwargs)
+        adapter = _plain_link_adapter(
+            through_model, source_fk_column, target_fk_column, client
+        )
+        pairs: Iterable[tuple[Any, Any]]
+        if adapter is None:
+            links = await link_query.all(client=client)
+            target_keys = (getattr(link, target_fk_column, None) for link in links)
+            # Read the hydrated links again during grouping, after the target query.
+            pairs = (
+                (
+                    getattr(link, source_fk_column, None),
+                    getattr(link, target_fk_column, None),
+                )
+                for link in links
+            )
+        else:
+            projected = await link_query.values_list(
+                source_fk_column, target_fk_column
+            ).all(client=client)
+            pairs = adapter.validate_python(projected)
+            target_keys = (target_id for _, target_id in pairs)
 
-        # Collect target IDs from links using FK column names
-        target_ids: list[Any] = []
-        seen_targets: set[Any] = set()
-        for link in links:
-            target_id = getattr(link, target_fk_column, None)
-            if target_id is not None and target_id not in seen_targets:
-                seen_targets.add(target_id)
-                target_ids.append(target_id)
+        target_ids = list(dict.fromkeys(key for key in target_keys if key is not None))
 
         # Query target model
         target_pk = _primary_key_meta(target_model)
@@ -778,9 +865,7 @@ class ExecutionMixin(Generic[TModel]):
 
         # Group targets by source ID using FK column names
         grouped: dict[Any, list[Model]] = {}
-        for link in links:
-            source_id = getattr(link, source_fk_column, None)
-            target_id = getattr(link, target_fk_column, None)
+        for source_id, target_id in pairs:
             if source_id is not None and target_id in targets_by_pk:
                 grouped.setdefault(source_id, []).append(targets_by_pk[target_id])
 

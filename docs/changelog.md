@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+### IN filters and many-to-many prefetch
+
+Local release-build medians with CPython 3.15.2. Prefetch measurements
+compare full hydration with the two-column projection on plain junctions and
+include the PostgreSQL 18 query and Python result construction. The two
+`IN` measurements cover client-side filter serialization before SQL execution.
+
+| Workload | Before | After |
+| :--- | ---: | ---: |
+| Serialize 10,000 integer IDs for `__in` | 1.23 ms | 0.16 ms |
+| Serialize 10,000 UUIDs for `__in` | 3.64 ms | 0.48 ms |
+| Prefetch 10,000 junction rows with shared targets | 44.2 ms | 20.9 ms |
+| Prefetch one junction row | 1.66 ms | 1.76 ms |
+
+Through models with extra fields or custom validation still require hydration.
+Prefetch now reads their stored keys in two passes over the hydrated models.
+With 100,000 links, 1,000 parents, eight shared targets, and an extra integer
+field on the through model, median live Python allocations at the start of
+the target query fell from **66.96 MiB to 60.10 MiB**. Each version ran in
+three fresh CPython 3.15.2 processes against PostgreSQL 18 with the same
+release build. All six runs attached the same 100,000 targets. These figures
+come from `tracemalloc` after a warm-up prefetch.
+
+### Raw SQL responses
+
+`execute_raw()` raises `ValueError` when a client returns a malformed decoded
+result. A valid empty result still returns `[]`. The statement may already
+have executed when response validation fails.
+
+### Raw SQL export memory
+
+A PostgreSQL 18 export through `execute_raw()` returned 100,000 rows with
+32 columns cycling through small integers, booleans, and NULLs. Using the
+MessagePack path brought median peak memory back into the 0.6.0 range.
+
+| Revision | Peak RSS, median (range) | Control median | Export minus control |
+| :--- | ---: | ---: | ---: |
+| Released 0.6.0 | 168.30 MiB (166.31–168.38) | 45.41 MiB | 122.89 MiB |
+| Earlier PR #36 revision using native raw rows | 228.75 MiB (228.08–228.95) | 45.50 MiB | 183.25 MiB |
+| Revised PR #36 using MessagePack | 167.03 MiB (166.84–169.41) | 45.36 MiB | 121.67 MiB |
+
+Each median covers three fresh CPython 3.15.2 processes on macOS with release
+builds. Peak RSS includes the materialized Python dictionaries. The control
+opened and closed the same connection without running the export.
+
 ## 0.6.0 — PostgreSQL notifications and native SELECT rows
 
 - `db.listen()` subscribes to PostgreSQL notifications with one dedicated connection

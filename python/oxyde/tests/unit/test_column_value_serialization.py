@@ -337,3 +337,54 @@ async def test_update_copies_column_named_by_f_enum():
     assert client.calls[0]["values"] == {
         "token": {"__expr__": {"type": "column", "name": "row_id"}}
     }
+
+
+@pytest.mark.parametrize("use_native", [True, False])
+def test_in_filter_serialization_preserves_ir_and_generator_snapshot(monkeypatch, use_native):
+    from oxyde.core.types import serialize_value
+    from oxyde.queries import conditions
+
+    class Choice(IntEnum):
+        ONE = 1
+
+    assert conditions.serialize_filter_list is not None
+    if not use_native:
+        monkeypatch.setattr(conditions, "serialize_filter_list", None)
+    for values in (
+        [], [1], [1, 2, 3], [ROW_ID, UUID(int=2)],
+        [Choice.ONE, {"dates": (CREATED_AT, None)}, bytearray(b"abc"), Decimal("1.50")],
+    ):
+        condition = conditions.Condition("id", "IN", values)
+        expected = serialize_value(values)
+        actual = condition.to_ir()["value"]
+        assert actual == expected
+        assert msgpack.packb(actual) == msgpack.packb(expected)
+
+    source = [ROW_ID, UUID(int=2)]
+    query = WriteModel.objects.filter(id__in=iter(source))
+    source.clear()
+    assert query.to_ir()["filter_tree"]["value"] == [str(ROW_ID), str(UUID(int=2))]
+
+
+def test_in_filter_observes_serializer_changes_and_propagates_first_error(monkeypatch):
+    from oxyde.queries.conditions import Condition
+
+    calls = []
+
+    class Switch:
+        pass
+
+    def convert_int(value):
+        calls.append(value)
+        if value == 2:
+            raise ValueError("rejected filter value")
+        return str(value)
+
+    def switch(value):
+        monkeypatch.setitem(TYPE_REGISTRY, int, TypeDescriptor("numeric", convert_int))
+        return None
+
+    monkeypatch.setitem(TYPE_REGISTRY, Switch, TypeDescriptor("generic", switch))
+    with pytest.raises(ValueError, match="rejected filter value"):
+        Condition("id", "IN", [0, Switch(), 1, 2, 3]).to_ir()
+    assert calls == [1, 2]

@@ -111,6 +111,7 @@ fn oxyde_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(execute::execute_rows_in_transaction, m)?)?;
     m.add_class::<result_rows::ResultRows>()?;
     m.add_function(wrap_pyfunction!(serialize::serialize_column_values, m)?)?;
+    m.add_function(wrap_pyfunction!(serialize::serialize_filter_list, m)?)?;
     m.add_function(wrap_pyfunction!(pool::begin_transaction, m)?)?;
     m.add_function(wrap_pyfunction!(pool::commit_transaction, m)?)?;
     m.add_function(wrap_pyfunction!(pool::rollback_transaction, m)?)?;
