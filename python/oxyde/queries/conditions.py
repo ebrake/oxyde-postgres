@@ -52,7 +52,8 @@ from typing import Any
 
 from oxyde.core import ir
 from oxyde.core.ir import FilterNode
-from oxyde.core.types import serialize_value
+from oxyde.core.types import _BUILTIN_TYPE_REGISTRY, TYPE_REGISTRY, serialize_value
+from oxyde.core.wrapper import serialize_filter_list
 
 
 class Condition:
@@ -80,10 +81,20 @@ class Condition:
         etc. are converted to msgpack-safe representations before hitting
         the IR dict.
         """
+        if (
+            self.operator == "IN"
+            and type(self.value) is list
+            and serialize_filter_list is not None
+        ):
+            value = serialize_filter_list(
+                self.value, serialize_value, TYPE_REGISTRY, _BUILTIN_TYPE_REGISTRY
+            )
+        else:
+            value = serialize_value(self.value)
         return ir.filter_condition(
             field=self.field,
             operator=self.operator,
-            value=serialize_value(self.value),
+            value=value,
             column=self.column,
             escape=self.escape,
         )

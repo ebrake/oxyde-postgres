@@ -351,6 +351,8 @@ async def execute_raw(
     Raises:
         RuntimeError: If no connection is available.
         ManagerError: If both 'using' and 'client' are provided.
+        ValueError: If the decoded response has an invalid result envelope.
+            The SQL statement may already have executed.
     """
 ```
 

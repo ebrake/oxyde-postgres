@@ -2,7 +2,9 @@
 
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyFloat, PyInt, PyString, PyTime};
+use pyo3::types::{
+    PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString, PyTime,
+};
 use uuid::Uuid;
 
 use crate::convert::{DECIMAL_TYPE, UUID_TYPE};
@@ -126,4 +128,22 @@ pub(crate) fn serialize_column_values<'py>(
         })?;
     }
     Ok(result)
+}
+
+/// Serialize one IN operand. The iterator follows Python list iteration even
+/// when a user serializer appends to or shortens the input during a callback.
+#[pyfunction]
+pub(crate) fn serialize_filter_list<'py>(
+    values: &Bound<'py, PyList>,
+    fallback: &Bound<'py, PyAny>,
+    registry: &Bound<'py, PyDict>,
+    builtins: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyList>> {
+    let output = PyList::empty(values.py());
+    for value in values.try_iter()? {
+        let value = value?;
+        let serialized = serialize_value(&value, fallback, registry, builtins)?.unwrap_or(value);
+        output.append(serialized)?;
+    }
+    Ok(output)
 }

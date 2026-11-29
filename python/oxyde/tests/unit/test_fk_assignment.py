@@ -649,8 +649,8 @@ async def test_prefetch_records_related_key_provenance(many_to_many):
             is_table = True
 
     class FactoryMembership(Model):
-        group: FactoryGroup | None = None
-        author: FactoryAuthor | None = None
+        group: FactoryGroup
+        author: FactoryAuthor
 
         class Meta:
             is_table = True

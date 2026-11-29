@@ -161,6 +161,10 @@ def _load_functions() -> dict[str, Callable[..., Any]]:
                 f"got {abi_version}"
             )
 
+        # Older ABI-compatible cores can build filters with the Python serializer.
+        if hasattr(core, "serialize_filter_list"):
+            exports["serialize_filter_list"] = core.serialize_filter_list
+
         # Load each function from registry
         for rust_name, export_name, is_async, is_noop in _FUNCTION_REGISTRY:
             if hasattr(core, rust_name):
@@ -212,6 +216,7 @@ migration_validate_schema = _exports["migration_validate_schema"]
 migration_validate_extension_name = _exports["migration_validate_extension_name"]
 migration_infer_name = _exports["migration_infer_name"]
 SchemaReplay = _exports["SchemaReplay"]
+serialize_filter_list = _exports.get("serialize_filter_list")
 serialize_column_values = _exports["serialize_column_values"]
 
 

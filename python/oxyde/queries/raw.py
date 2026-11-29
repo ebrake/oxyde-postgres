@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from oxyde._msgpack import msgpack
+from oxyde.queries._result_set import fetch_msgpack_result
 from oxyde.queries.base import _resolve_execution_client
 
 if TYPE_CHECKING:
@@ -63,6 +63,8 @@ async def execute_raw(
     Raises:
         RuntimeError: If no connection is available.
         ManagerError: If both 'using' and 'client' are provided.
+        ValueError: If the decoded response has an invalid result envelope.
+            The SQL statement may already have executed.
 
     Example:
         # Simple SELECT
@@ -104,11 +106,8 @@ async def execute_raw(
         "params": params or [],
     }
 
-    result_bytes = await execution_client.execute(ir)
-
-    # Columnar format from Rust: (columns, rows) -> list[dict]
-    columns, rows = msgpack.unpackb(result_bytes, raw=False)
-    return [dict(zip(columns, row)) for row in rows]
+    result = await fetch_msgpack_result(execution_client, ir, strict_raw=True)
+    return result.dicts(result.columns)
 
 
 __all__ = ["execute_raw"]

@@ -232,7 +232,7 @@ class PostTag(Model):
 
 ### Working with M2M
 
-M2M relations are supported by `prefetch()`. The through model must have FK fields to both models:
+The through model must have a foreign key to each model. For a plain junction with integer, string, or UUID keys, `prefetch()` can read the two stored keys even when the relation fields are required. Through models with custom validation use the regular model hydration path.
 
 ```python
 # Load posts with their tags
