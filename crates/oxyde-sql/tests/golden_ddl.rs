@@ -123,6 +123,7 @@ impl FieldDefExt for FieldDef {
 
 fn table(name: &str, fields: Vec<FieldDef>) -> TableDef {
     TableDef {
+        primary_key: None,
         name: name.into(),
         fields,
         indexes: vec![],
@@ -389,14 +390,18 @@ fn create_table_with_fk() {
 fn add_drop_column_table() {
     let ops = [
         MigrationOp::AddColumn {
+            defer_primary_key: false,
             table: "users".into(),
             field: field("nickname", S::String { length: None }).nullable(),
         },
         MigrationOp::AddColumn {
+            defer_primary_key: false,
             table: "users".into(),
             field: field("score", S::BigInteger).default_sql("0"),
         },
         MigrationOp::DropColumn {
+            drop_key_effects: None,
+            defer_primary_key: false,
             table: "users".into(),
             field: "legacy_flag".into(),
             field_def: None,
@@ -414,6 +419,8 @@ fn alter_column() {
     let ops = [
         // type change: int → str(50)
         MigrationOp::AlterColumn {
+            legacy_scalar_unique: false,
+            key_columns: None,
             column: None,
             changes: None,
             table: "users".into(),
@@ -428,6 +435,8 @@ fn alter_column() {
         },
         // NOT NULL → NULL
         MigrationOp::AlterColumn {
+            legacy_scalar_unique: false,
+            key_columns: None,
             column: None,
             changes: None,
             table: "users".into(),
@@ -442,6 +451,8 @@ fn alter_column() {
         },
         // set default
         MigrationOp::AlterColumn {
+            legacy_scalar_unique: false,
+            key_columns: None,
             column: None,
             changes: None,
             table: "users".into(),
@@ -456,6 +467,8 @@ fn alter_column() {
         },
         // drop default
         MigrationOp::AlterColumn {
+            legacy_scalar_unique: false,
+            key_columns: None,
             column: None,
             changes: None,
             table: "users".into(),
@@ -468,6 +481,8 @@ fn alter_column() {
         },
         // add unique
         MigrationOp::AlterColumn {
+            legacy_scalar_unique: false,
+            key_columns: None,
             column: None,
             changes: None,
             table: "users".into(),
@@ -482,6 +497,8 @@ fn alter_column() {
         },
         // drop unique
         MigrationOp::AlterColumn {
+            legacy_scalar_unique: false,
+            key_columns: None,
             column: None,
             changes: None,
             table: "users".into(),
@@ -746,6 +763,7 @@ fn columns_nulls_not_distinct() {
             ),
         },
         MigrationOp::AddColumn {
+            defer_primary_key: false,
             table: "contacts".into(),
             field: email,
         },
@@ -767,6 +785,8 @@ fn alter_column_nulls_not_distinct() {
     ]
     .into_iter()
     .map(|(old_field, new_field)| MigrationOp::AlterColumn {
+        legacy_scalar_unique: false,
+        key_columns: None,
         column: None,
         changes: None,
         table: "users".into(),
@@ -978,6 +998,8 @@ fn alter_column_enum() {
     let ops = [
         // TEXT → enum (upgrade path)
         MigrationOp::AlterColumn {
+            legacy_scalar_unique: false,
+            key_columns: None,
             column: None,
             changes: None,
             table: "posts".into(),
@@ -993,6 +1015,8 @@ fn alter_column_enum() {
         },
         // enum → TEXT (user dropped the enum annotation)
         MigrationOp::AlterColumn {
+            legacy_scalar_unique: false,
+            key_columns: None,
             column: None,
             changes: None,
             table: "posts".into(),
@@ -1023,4 +1047,21 @@ fn extensions() {
         [] as [String; 0]
     );
     snap("extensions", &ops, ALL_DIALECTS);
+}
+
+#[test]
+fn composite_primary_key() {
+    let mut def = table(
+        "samples",
+        vec![
+            field("id", S::BigInteger).pk().nullable(),
+            field("part", S::BigInteger).nullable(),
+        ],
+    );
+    def.primary_key = Some(vec!["part".into(), "id".into()]);
+    snap(
+        "composite_primary_key",
+        &[MigrationOp::CreateTable { table: def }],
+        ALL_DIALECTS,
+    );
 }

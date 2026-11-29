@@ -170,6 +170,8 @@ class MigrationContext:
         indexes: list[dict[str, Any]] | None = None,
         foreign_keys: list[dict[str, Any]] | None = None,
         checks: list[dict[str, Any]] | None = None,
+        *,
+        primary_key: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         """Create a table.
 
@@ -184,6 +186,11 @@ class MigrationContext:
             "type": "create_table",
             "table": {
                 "name": name,
+                **(
+                    {"primary_key": list(primary_key)}
+                    if primary_key is not None
+                    else {}
+                ),
                 "fields": fields,
                 "indexes": indexes or [],
                 "foreign_keys": foreign_keys or [],
@@ -192,10 +199,50 @@ class MigrationContext:
             },
         }
 
+        if primary_key is not None:
+            if not isinstance(primary_key, (tuple, list)):
+                raise TypeError("primary_key must be a tuple or list of columns")
+            from oxyde.migrations.replay import SchemaState
+
+            SchemaState().apply_operation(op)
+
         if self._mode == "collect":
             self._operations.append(op)
         else:
             self._execute_operation(op)
+
+    def alter_primary_key(
+        self,
+        table: str,
+        columns: list[str] | tuple[str, ...],
+        *,
+        _effects: dict[str, Any] | None = None,
+    ) -> None:
+        """Replace the database primary key with these ordered column names."""
+        if not isinstance(columns, (tuple, list)):
+            raise TypeError("columns must be a tuple or list")
+        self._primary_key_op(
+            {"type": "alter_primary_key", "table": table, "new": list(columns)},
+            _effects,
+        )
+
+    def drop_primary_key(
+        self, table: str, *, _effects: dict[str, Any] | None = None
+    ) -> None:
+        """Remove the primary key, refusing to remove dependent foreign keys."""
+        self._primary_key_op({"type": "drop_primary_key", "table": table}, _effects)
+
+    def _primary_key_op(
+        self, op: dict[str, Any], effects: dict[str, Any] | None
+    ) -> None:
+        if effects is not None:
+            op["effects"] = effects
+        state = self._get_schema_state()
+        resolved = state.resolve_operation(op)
+        if self._mode == "collect":
+            self._operations.append(op)
+        else:
+            self._execute_operation(resolved, replay_op=op)
 
     def drop_table(self, name: str) -> None:
         """Drop a table.
@@ -232,14 +279,18 @@ class MigrationContext:
     # Column operations
     # ========================================================================
 
-    def add_column(self, table: str, field: dict[str, Any]) -> None:
+    def add_column(
+        self, table: str, field: dict[str, Any], *, defer_primary_key: bool = False
+    ) -> None:
         """Add a column to a table.
 
         Args:
             table: Table name
             field: Field definition dict
         """
-        op = {"type": "add_column", "table": table, "field": field}
+        op: dict[str, Any] = {"type": "add_column", "table": table, "field": field}
+        if defer_primary_key:
+            op["defer_primary_key"] = True
 
         if self._mode == "collect":
             self._operations.append(op)
@@ -258,7 +309,9 @@ class MigrationContext:
         if self._mode == "collect":
             self._operations.append(op)
         else:
-            self._execute_operation(op)
+            self._execute_operation(
+                self._get_schema_state().resolve_operation(op), replay_op=op
+            )
 
     def rename_column(self, table: str, old_name: str, new_name: str) -> None:
         """Rename a column.
@@ -280,7 +333,14 @@ class MigrationContext:
         else:
             self._execute_operation(op)
 
-    def alter_column(self, table: str, field_name: str, **changes: Any) -> None:
+    def alter_column(
+        self,
+        table: str,
+        field_name: str,
+        *,
+        _key_columns: list[str] | None = None,
+        **changes: Any,
+    ) -> None:
         """Alter column properties (nullable, type, default, etc.).
 
         Args:
@@ -295,6 +355,7 @@ class MigrationContext:
                 "table": table,
                 "column": field_name,
                 "changes": changes,
+                **({"key_columns": _key_columns} if _key_columns is not None else {}),
             }
             self._operations.append(op)
             return
@@ -309,7 +370,8 @@ class MigrationContext:
             "changes": changes,
         }
         self._execute_operation(
-            resolve_alter_column(state, table, field_name, changes), replay_op=op
+            resolve_alter_column(state, table, field_name, changes, _key_columns),
+            replay_op=op,
         )
 
     # ========================================================================

@@ -57,7 +57,7 @@ from collections.abc import Callable
 from typing import Any
 
 # Expected ABI version - must match __abi_version__ in Rust module
-EXPECTED_ABI_VERSION = 3
+EXPECTED_ABI_VERSION = 4
 
 _REINSTALL_CORE = (
     "Reinstall oxyde-postgres, or run make build-core-dev in a source checkout."
@@ -81,6 +81,9 @@ _FUNCTION_REGISTRY: list[tuple[str, str, bool, bool]] = [
     ("execute_in_transaction", "execute_in_transaction", True, False),
     ("execute_rows", "execute_rows", True, False),
     ("execute_rows_in_transaction", "execute_rows_in_transaction", True, False),
+    ("_prefetch_distinct", "_prefetch_distinct", False, False),
+    ("_prefetch_reverse", "_prefetch_reverse", False, False),
+    ("_prefetch_many", "_prefetch_many", False, False),
     # Write-value serialization
     ("serialize_column_values", "serialize_column_values", False, False),
     # Transactions
@@ -97,6 +100,7 @@ _FUNCTION_REGISTRY: list[tuple[str, str, bool, bool]] = [
     ("render_sql_debug", "render_sql_debug", False, False),
     ("explain", "explain_query", True, False),  # Renamed for API consistency
     # Migrations
+    ("ModelKeys", "ModelKeys", False, False),
     ("SchemaReplay", "SchemaReplay", False, False),
     ("migration_compute_diff", "migration_compute_diff", False, False),
     ("migration_to_sql", "migration_to_sql", False, False),
@@ -196,6 +200,9 @@ listen = _exports["listen"]
 execute_in_transaction = _exports["execute_in_transaction"]
 execute_rows = _exports["execute_rows"]
 execute_rows_in_transaction = _exports["execute_rows_in_transaction"]
+_prefetch_distinct = _exports["_prefetch_distinct"]
+_prefetch_reverse = _exports["_prefetch_reverse"]
+_prefetch_many = _exports["_prefetch_many"]
 init_pool = _exports["init_pool"]
 init_pool_overwrite = _exports["init_pool_overwrite"]
 close_pool = _exports["close_pool"]
@@ -215,6 +222,7 @@ migration_to_sql = _exports["migration_to_sql"]
 migration_validate_schema = _exports["migration_validate_schema"]
 migration_validate_extension_name = _exports["migration_validate_extension_name"]
 migration_infer_name = _exports["migration_infer_name"]
+ModelKeys = _exports["ModelKeys"]
 SchemaReplay = _exports["SchemaReplay"]
 serialize_filter_list = _exports.get("serialize_filter_list")
 serialize_column_values = _exports["serialize_column_values"]
@@ -326,6 +334,7 @@ __all__ = [
     "migration_validate_schema",
     "migration_validate_extension_name",
     "migration_infer_name",
+    "ModelKeys",
     "SchemaReplay",
     "DatabaseError",
     "UnsupportedServerVersionError",

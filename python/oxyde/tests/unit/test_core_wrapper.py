@@ -21,19 +21,38 @@ async def test_stale_core_uses_raising_stubs(monkeypatch, capsys):
     stale_execute = AsyncMock()
     stale_render = Mock()
     stale_core.__dict__.update(
-        __abi_version__=2, execute=stale_execute, render_sql_debug=stale_render
+        __abi_version__=3, execute=stale_execute, render_sql_debug=stale_render
     )
     monkeypatch.setitem(sys.modules, "oxyde._oxyde_core", stale_core)
 
     functions = _load_functions()
 
     warning = capsys.readouterr().err
-    assert "ABI version mismatch: expected 3, got 2" in warning
+    assert "ABI version mismatch: expected 4, got 3" in warning
     assert "Reinstall oxyde-postgres, or run make build-core-dev" in warning
     with pytest.raises(RuntimeError, match="missing 'execute'"):
         await functions["execute"]("default", b"")
     with pytest.raises(RuntimeError, match="missing 'render_sql_debug'"):
         functions["render_sql_debug"](b"")
+    from oxyde import core
+    from oxyde.db import schema
+    from oxyde.migrations.context import MigrationContext
+
+    monkeypatch.setattr(core, "SchemaReplay", functions["SchemaReplay"])
+    for mode in ("collect", "execute"):
+        ctx = MigrationContext(mode=mode)
+        with pytest.raises(RuntimeError, match="Reinstall oxyde-postgres"):
+            ctx.create_table("events", [], primary_key=["id", "part"])
+        assert ctx.get_collected_operations() == [] and ctx._sql_statements == []
+    database = Mock(spec=AsyncDatabase, url="postgresql://localhost/example")
+    dispatch = AsyncMock()
+    monkeypatch.setattr(schema, "execute_raw", dispatch)
+    monkeypatch.setattr(
+        schema, "migration_compute_diff", functions["migration_compute_diff"]
+    )
+    with pytest.raises(RuntimeError, match="Reinstall oxyde-postgres"):
+        await schema.create_tables(database)
+    dispatch.assert_not_called()
     stale_execute.assert_not_called()
     stale_render.assert_not_called()
     for name in ("execute_rows", "execute_rows_in_transaction"):
@@ -44,7 +63,7 @@ async def test_stale_core_uses_raising_stubs(monkeypatch, capsys):
 def test_native_rows_exports():
     core = pytest.importorskip("oxyde._oxyde_core")
 
-    assert core.__abi_version__ == 3
+    assert core.__abi_version__ == 4
     assert wrapper.execute_rows is core.execute_rows
     assert wrapper.execute_rows_in_transaction is core.execute_rows_in_transaction
     assert core.ResultRows.__module__ == "oxyde._oxyde_core"
@@ -239,3 +258,29 @@ def test_import_oxyde_leaves_top_level_extension_unloaded():
         ],
         check=True,
     )
+
+
+def test_stale_key_binding_is_required_only_for_explicit_keys(monkeypatch):
+    from oxyde import Model
+    from oxyde import core
+    from oxyde.models.registry import registered_tables
+
+    missing = wrapper._make_stub("ModelKeys", False, False)
+    monkeypatch.setattr(core, "ModelKeys", missing)
+
+    class LegacyWithoutCore(Model):
+        value: int
+
+        class Meta:
+            is_table = True
+
+    assert LegacyWithoutCore in registered_tables().values()
+    with pytest.raises(RuntimeError, match="Reinstall oxyde-postgres"):
+
+        class ExplicitWithoutCore(Model):
+            value: int
+            other: int
+
+            class Meta:
+                is_table = True
+                primary_key = ("value", "other")

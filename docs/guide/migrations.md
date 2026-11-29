@@ -34,6 +34,55 @@ connection to prevent concurrent migration runners. Ordinary DDL runs in a
 transaction; see [Enum Migrations](#enum-migrations) for operations that make
 Oxyde execute a migration without a transaction.
 
+## Changing a database primary key
+
+`makemigrations` generates a reversible operation when the ordered key
+changes. A hand-written migration uses physical database column names.
+
+```python
+def upgrade(ctx):
+    ctx.alter_primary_key("readings", ["id", "observed_at"])
+
+def downgrade(ctx):
+    ctx.alter_primary_key("readings", ["id"])
+```
+
+For a new table, pass `primary_key=["id", "observed_at"]` to `ctx.create_table`.
+Use `ctx.drop_primary_key("readings")` to restore a previously keyless table.
+If the active model still declares a key or infers one from `db_pk`, the
+next `makemigrations` proposes to restore it.
+
+PostgreSQL locks the table for the replacement and builds a unique index.
+Existing rows must satisfy the proposed key, including on downgrade. Oxyde
+looks up the current constraint by its columns and leaves a matching key
+in place. Columns leaving the key regain their declared nullability where
+schema history permits it. For an untracked table, specify any desired
+nullability changes explicitly.
+
+An existing FK can depend on the old primary-key index even after you add a
+separate unique constraint on the same columns. `makemigrations` drops and
+recreates tracked FKs that reference the old key or an independent unique
+constraint removed by the replacement. This includes self-referencing FKs.
+When a rebuilt FK's definition changes, the migration uses the new definition.
+The referenced columns must still form a unique key after the change.
+For hand-written migrations, drop the referring FK before replacing the key,
+establish any required unique constraint, then recreate the FK. Use the same
+ordering in the downgrade. A remaining dependency, duplicate key or null key
+component aborts ordinary transactional migrations.
+
+## Changing a serial column type
+
+Changing a serial column to an integer type leaves its owned sequence and
+keeps its default unless the migration changes it explicitly. A downgrade can
+restore the serial type and its original default using that sequence.
+Squashing stops if the final column definition cannot recreate its owned
+sequence. Keep the original history to preserve the sequence in fresh databases.
+When a migration changes the storage width of a column whose target type is
+serial, it also resizes the sequence. `makemigrations` refuses changes from
+non-serial to serial. If an authored migration targets serial and the column
+has no owned sequence, migration execution raises an error and requires an
+explicit sequence migration.
+
 ## CLI Commands
 
 ### makemigrations

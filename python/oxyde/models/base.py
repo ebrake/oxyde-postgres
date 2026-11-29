@@ -128,7 +128,6 @@ from oxyde.models.utils import (
     _extract_inner_constraints,
     _LoadedFieldsSet,
     _requires_json_text,
-    _unpack_annotated,
     _unwrap_annotated_optional,
     _unwrap_optional,
 )
@@ -196,17 +195,16 @@ def _pk_provenance_wrap(data: Any, handler: ValidatorFunctionWrapHandler) -> Any
         _PK_VALIDATION.reset(token)
 
 
-def _get_pk_field_name(model_cls: type) -> str:
-    """Get the primary key field name from a Model class.
-
-    Uses cached pk_field if available (model is finalized),
-    otherwise scans model_fields for db_pk=True.
-    Defaults to "id" if no PK found.
-    """
-    # Use cached PK if available (model is finalized)
-    if hasattr(model_cls, "_db_meta") and model_cls._db_meta.pk_field:
-        pk: str = model_cls._db_meta.pk_field
-        return pk
+def _default_fk_target_field(model_cls: type) -> str:
+    """Choose the implicit FK target, which can be a declared physical key."""
+    meta = getattr(model_cls, "_db_meta", None)
+    if meta is not None:
+        if meta.primary_key_fields and len(meta.primary_key_fields) == 1:
+            field: str = meta.primary_key_fields[0]
+            return field
+        if meta.pk_field:
+            pk: str = meta.pk_field
+            return pk
 
     # Fallback: check model_fields directly for db_pk=True
     if hasattr(model_cls, "model_fields"):
@@ -246,6 +244,21 @@ class OxydeModelMeta(ModelMetaclass):
                 pending_fk_fields.append((field_name, annotation, field_info))
             elif isinstance(inner_type, (str, ForwardRef)):
                 pending_fk_fields.append((field_name, annotation, field_info))
+
+        for key_field in cls._db_meta.primary_key_fields or ():
+            if key_field in cls.model_fields:
+                continue
+            # A pending FK can still contribute a stored synthetic field.
+            for field_name, _, pending_field_info in pending_fk_fields:
+                db_column = getattr(pending_field_info, "db_column", None)
+                if key_field == db_column or (
+                    not db_column and key_field.startswith(f"{field_name}_")
+                ):
+                    break
+            else:
+                raise ValueError(
+                    f"{cls.__qualname__}.Meta.primary_key: {key_field!r} is not a stored model field"
+                )
 
         cls.__pending_fk_fields__ = pending_fk_fields
         cls.__fk_fields_resolved__ = False
@@ -289,6 +302,55 @@ def _get_db_attr(field: FieldInfo, attr_name: str, default: Any = None) -> Any:
     if isinstance(field, OxydeFieldInfo):
         return getattr(field, attr_name, default)
     return default
+
+
+def _resolve_fk_annotation(model: type[Model], hint: Any) -> Any:
+    annotation, _ = _unwrap_annotated_optional(hint)
+    if isinstance(annotation, (str, ForwardRef)):
+        ref = ForwardRef(annotation) if isinstance(annotation, str) else annotation
+        hint = typing_module.evaluate_forward_ref(
+            ref, globals=_build_globalns(model), locals=dict(model.__dict__)
+        )
+        annotation, _ = _unwrap_annotated_optional(hint)
+    return annotation
+
+
+def _synthetic_fk_type(
+    model: type[Model], column: str, visiting: set[tuple[type[Model], str]]
+) -> type | None:
+    """Find a synthetic key's type before its model has finalized.
+
+    Propagate NameError for an unresolved annotation so finalization can retry.
+    """
+    field = model.model_fields.get(column)
+    if field is not None:
+        annotation = _resolve_fk_annotation(model, field.annotation)
+        return annotation if isinstance(annotation, type) else None
+
+    key = (model, column)
+    if key in visiting:
+        return None
+    visiting.add(key)
+
+    for field_name, hint, field_info in model.__pending_fk_fields__:
+        db_column = _get_db_attr(field_info, "db_column")
+        db_fk = _get_db_attr(field_info, "db_fk")
+        if db_column:
+            if db_column != column:
+                continue
+        elif db_fk:
+            if f"{field_name}_{db_fk}" != column:
+                continue
+        elif not column.startswith(f"{field_name}_"):
+            continue
+
+        target = _resolve_fk_annotation(model, hint)
+        if not (isinstance(target, type) and issubclass(target, Model)):
+            continue
+        target_field = db_fk or _default_fk_target_field(target)
+        if (db_column or f"{field_name}_{target_field}") == column:
+            return _synthetic_fk_type(target, target_field, visiting)
+    return None
 
 
 @dataclass_transform(
@@ -539,6 +601,7 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
             "table_name",
             "schema",
             "comment",
+            "primary_key",
             "indexes",
             "unique_together",
             "constraints",
@@ -550,6 +613,25 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
             for group in (meta_dict.get("unique_together", []) or [])
         ]
         constraints = list(meta_dict.get("constraints", []) or [])
+        primary_key = meta_dict.get("primary_key")
+        if "primary_key" in meta_dict:
+            if not is_table:
+                raise TypeError("Meta.primary_key requires a table model")
+            if not isinstance(primary_key, (tuple, list)) or not all(
+                isinstance(name, str) for name in primary_key
+            ):
+                raise TypeError(
+                    "Meta.primary_key must be a tuple or list of field names"
+                )
+            if not primary_key:
+                raise ValueError(
+                    "Meta.primary_key must contain at least one field name"
+                )
+            if len(set(primary_key)) != len(primary_key):
+                raise ValueError(
+                    "Meta.primary_key cannot contain duplicate field names"
+                )
+            primary_key = tuple(primary_key)
         raw_extensions = meta_dict.get("extensions", ())
         if not isinstance(raw_extensions, (tuple, list)):
             raise TypeError("Meta.extensions must be a tuple or list of strings")
@@ -571,6 +653,7 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
             table_name=meta_dict.get("table_name"),
             schema=meta_dict.get("schema"),
             comment=meta_dict.get("comment"),
+            primary_key_fields=primary_key,
             indexes=indexes,
             unique_together=unique_together,
             constraints=constraints,
@@ -701,16 +784,14 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
             cls.__fk_fields_resolved__ = False
             return
 
-        fields_to_add: list[tuple[str, Any, FieldInfo]] = []
-
+        fields_to_add: dict[str, tuple[Any, FieldInfo]] = {}
         for field_name, _annotation, field_info in pending_fk:
             # Get resolved type hint
             hint = hints.get(field_name)
             if hint is None:
                 continue
 
-            base_hint, _ = _unpack_annotated(hint)
-            inner_type, is_optional = _unwrap_optional(base_hint)
+            inner_type, is_optional = _unwrap_annotated_optional(hint)
 
             # Check if it's a Model subclass
             if not (isinstance(inner_type, type) and issubclass(inner_type, Model)):
@@ -718,19 +799,15 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
 
             # Get target field: db_fk or auto-detect PK
             target_model = inner_type
-            db_fk = None
-            if isinstance(field_info, OxydeFieldInfo):
-                db_fk = getattr(field_info, "db_fk", None)
-            target_field_name = db_fk or _get_pk_field_name(target_model)
-
-            # Get target field type from target model
-            target_field_info = target_model.model_fields.get(target_field_name)
-            if target_field_info is None:
-                fk_type: type = int  # fallback
-            else:
-                fk_annotation = target_field_info.annotation
-                fk_type_inner, _ = _unwrap_optional(fk_annotation)
-                fk_type = fk_type_inner if isinstance(fk_type_inner, type) else int
+            db_fk = _get_db_attr(field_info, "db_fk")
+            target_field_name = db_fk or _default_fk_target_field(target_model)
+            try:
+                fk_type = (
+                    _synthetic_fk_type(target_model, target_field_name, set()) or int
+                )
+            except NameError:
+                cls.__fk_fields_resolved__ = False
+                return
 
             # Build FK column name: db_column or {field_name}_{target_field}
             db_column = None
@@ -766,36 +843,31 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
             # Carry column-level attributes from the virtual FK field over to
             # the synthetic column — it is the real DB column, so db_unique
             # and the index attributes must live on it.
-            fields_to_add.append(
-                (
-                    fk_column_name,
-                    fk_column_type,
-                    Field(
-                        default=fk_default,
-                        validation_alias=AliasChoices(
-                            fk_column_name, AliasPath(field_name, target_field_name)
-                        ),
-                        db_nullable=db_nullable,
-                        db_unique=db_unique,
-                        db_nulls_distinct=db_nulls_distinct,
-                        db_index=db_index,
-                        db_index_name=db_index_name,
-                        db_index_method=db_index_method,
+            fields_to_add[fk_column_name] = (
+                fk_column_type,
+                Field(
+                    default=fk_default,
+                    validation_alias=AliasChoices(
+                        fk_column_name, AliasPath(field_name, target_field_name)
                     ),
-                )
+                    db_nullable=db_nullable,
+                    db_unique=db_unique,
+                    db_nulls_distinct=db_nulls_distinct,
+                    db_index=db_index,
+                    db_index_name=db_index_name,
+                    db_index_method=db_index_method,
+                ),
             )
 
         if not fields_to_add:
             return
 
         # Add fields to model
-        added_fields: list[str] = []
-        for fk_column_name, fk_column_type, fk_field_info in fields_to_add:
+        for fk_column_name, (fk_column_type, fk_field_info) in fields_to_add.items():
             cls.__annotations__[fk_column_name] = fk_column_type
             # Preserve OxydeFieldInfo with db_nullable
             fk_field_info.annotation = fk_column_type
             cls.__pydantic_fields__[fk_column_name] = fk_field_info
-            added_fields.append(fk_column_name)
 
         # Rebuild model to include new fields
         # May fail if other forward refs are not yet resolvable
@@ -803,7 +875,7 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
             cls.model_rebuild(force=True)
         except PydanticUndefinedAnnotation:
             # Forward ref not resolvable yet - revert and retry later
-            for fk_column_name in added_fields:
+            for fk_column_name in fields_to_add:
                 cls.__annotations__.pop(fk_column_name, None)
                 cls.__pydantic_fields__.pop(fk_column_name, None)
             cls.__fk_fields_resolved__ = False
@@ -892,7 +964,7 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
                     target_field = db_fk
                 else:
                     # Auto-detect PK field of target model
-                    target_field = _get_pk_field_name(python_type)
+                    target_field = _default_fk_target_field(python_type)
 
                 # FK column name: db_column override or {field_name}_{target_field}
                 column_name = db_column or f"{field_name}_{target_field}"

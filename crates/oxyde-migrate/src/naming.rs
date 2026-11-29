@@ -43,8 +43,10 @@ pub fn infer_migration_name(ops: &[MigrationOp]) -> String {
         MigrationOp::AddEnumValue { name, value, .. } => format!("add_{value}_to_{name}_enum"),
         MigrationOp::AlterEnumType { name, .. } => format!("alter_{name}_enum"),
         MigrationOp::CreateTable { table } => format!("create_{}_table", table.name),
+        MigrationOp::AlterPrimaryKey { table, .. } => format!("alter_{table}_primary_key"),
+        MigrationOp::DropPrimaryKey { table, .. } => format!("drop_{table}_primary_key"),
         MigrationOp::DropTable { name, .. } => format!("drop_{name}_table"),
-        MigrationOp::AddColumn { table, field } => format!("add_{}_to_{table}", field.name),
+        MigrationOp::AddColumn { table, field, .. } => format!("add_{}_to_{table}", field.name),
         MigrationOp::DropColumn { table, field, .. } => format!("drop_{field}_from_{table}"),
         MigrationOp::RenameTable { old_name, new_name } => {
             format!("rename_{old_name}_to_{new_name}")

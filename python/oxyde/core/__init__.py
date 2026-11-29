@@ -47,6 +47,7 @@ Submodules:
 
 from . import ir
 from .wrapper import (
+    ModelKeys,
     SchemaReplay,
     begin_transaction,
     close_all_pools,
@@ -99,6 +100,7 @@ __all__ = [
     "migration_validate_schema",
     "migration_validate_extension_name",
     "migration_infer_name",
+    "ModelKeys",
     "SchemaReplay",
     "ir",
 ]

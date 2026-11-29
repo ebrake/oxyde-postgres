@@ -3,8 +3,8 @@
 use oxyde_codec::{JoinSpec, LockType as OxydeLockType, QueryIR};
 use sea_query::ExprTrait;
 use sea_query::{
-    Alias, Asterisk, ColumnRef, Expr, Func, IntoColumnRef, IntoTableRef, LockType as SeaLockType,
-    Order, PostgresQueryBuilder, Query, SelectStatement, UnionType, Value,
+    Alias, Asterisk, ColumnRef, Expr, Func, IntoColumnRef, IntoTableRef, JoinType,
+    LockType as SeaLockType, Order, PostgresQueryBuilder, Query, SelectStatement, UnionType, Value,
 };
 
 use crate::aggregate::build_aggregate_for_table;
@@ -41,6 +41,11 @@ fn build_select_statement(ir: &QueryIR, dialect: Dialect) -> Result<SelectStatem
     // projection. Both UNION operands need to keep their normal row shape.
     let project_joins = ir.projects_join_columns()
         || (exists && ir.union_query.is_some() && !grouped && ir.project_joins != Some(false));
+    if project_joins && joins.iter().any(|join| join.target_default_collation) {
+        return Err(QueryError::InvalidQuery(
+            "target_default_collation requires non-projected joins (project_joins=false)".into(),
+        ));
+    }
     // Reserve `{result_prefix}__*` for columns owned by the joined relation
     // across both raw projections and model hydration.
     for annotation in annotations.iter().filter(|_| !grouped) {
@@ -407,9 +412,34 @@ fn apply_joins_only(
                 .into_column_ref(),
             None => (base_table.clone(), ColumnIdent(join.source_column.clone())).into_column_ref(),
         };
-        let right_col =
-            (join_alias.clone(), ColumnIdent(join.target_column.clone())).into_column_ref();
-        query.left_join(table_ref, Expr::col(left_col).equals(right_col));
+        if join.target_default_collation {
+            // A derived column has an implicit collation outside the subquery.
+            // Use the referencing column's collation for the comparison. PG
+            // requires FK collations to agree if either is nondeterministic.
+            let lookup = if join.target_column == "_oxyde_fk_match" {
+                "_oxyde_fk_match_2"
+            } else {
+                "_oxyde_fk_match"
+            };
+            let key = ColumnIdent(join.target_column.clone());
+            let projected = Query::select()
+                .column(key.clone())
+                .expr_as(
+                    Expr::cust_with_expr("$1 COLLATE pg_catalog.\"default\"", Expr::col(key)),
+                    Alias::new(lookup),
+                )
+                .from(TableIdent(join.table.clone()))
+                .take();
+            query.join_subquery(
+                JoinType::LeftJoin,
+                projected,
+                join_alias.clone(),
+                Expr::col(left_col).equals((join_alias, Alias::new(lookup))),
+            );
+        } else {
+            let right_col = (join_alias, ColumnIdent(join.target_column.clone())).into_column_ref();
+            query.left_join(table_ref, Expr::col(left_col).equals(right_col));
+        }
         // Note: no columns added - only JOIN clause for filtering
     }
 }

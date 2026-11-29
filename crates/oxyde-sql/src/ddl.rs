@@ -5,6 +5,25 @@
 //! structure (CREATE/ALTER/DROP TABLE, indexes, foreign keys) uses sea-query
 //! for dialect-specific syntax and identifier quoting.
 
+mod primary_key;
+
+fn ident(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn literal(value: &str) -> String {
+    format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+fn do_block(body: &str) -> String {
+    // A quoted identifier may itself contain the chosen dollar delimiter.
+    let mut tag = "$$".to_owned();
+    while body.contains(&tag) {
+        tag.insert(1, 'k');
+    }
+    format!("DO {tag}\n{body}\n{tag}")
+}
+
 use sea_query::{
     Alias, ColumnDef as SeaColumnDef, Expr, ForeignKey as SeaForeignKey,
     ForeignKeyAction as SeaFkAction, Index as SeaIndex, IndexColumn, IndexType, IntoIden,
@@ -14,9 +33,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::utils::{compile_scalar, ColumnTypes, ExprTypes};
 use crate::Dialect;
-use oxyde_codec::{
-    unique_constraint_name, FieldDef, ForeignKeyDef, IndexDef, IndexKey, MigrateError, MigrationOp,
-};
+use oxyde_codec::migration::ForeignKeyAction;
+use oxyde_codec::{FieldDef, ForeignKeyDef, IndexDef, IndexKey, MigrateError, MigrationOp};
 
 type Result<T> = std::result::Result<T, MigrateError>;
 
@@ -54,7 +72,7 @@ macro_rules! build_sql {
 // ── sea-query helpers ───────────────────────────────────────────────────────
 
 /// Convert `FieldDef` to sea-query `ColumnDef` with dialect-appropriate type and constraints.
-fn field_to_column_def(field: &FieldDef, dialect: Dialect) -> SeaColumnDef {
+fn field_to_column_def(field: &FieldDef, dialect: Dialect, key: Option<&[String]>) -> SeaColumnDef {
     let sql_type = crate::spec_sql::resolve_spec_type(
         &field.column_type,
         field.db_type.as_deref(),
@@ -67,7 +85,8 @@ fn field_to_column_def(field: &FieldDef, dialect: Dialect) -> SeaColumnDef {
     // sea-query's .extra() renders before .primary_key(), so for this case
     // we emit both keywords via .extra() and skip .primary_key().
 
-    if field.primary_key {
+    let inline_pk = key.is_none() && field.primary_key;
+    if inline_pk {
         col.primary_key();
     }
 
@@ -77,11 +96,13 @@ fn field_to_column_def(field: &FieldDef, dialect: Dialect) -> SeaColumnDef {
         }
     }
 
-    if !field.nullable && !field.primary_key {
+    if !inline_pk && (!field.nullable || key.is_some_and(|k| k.contains(&field.name))) {
         col.not_null();
     }
 
-    if field.unique && !field.primary_key {
+    if key.map_or(field.unique && !field.primary_key, |k| {
+        field.independent_unique(k)
+    }) {
         if field.nulls_not_distinct {
             col.extra(unique_clause(field));
         } else {
@@ -106,12 +127,12 @@ fn unique_clause(field: &FieldDef) -> &'static str {
 
 /// Parse FK action string to sea-query `ForeignKeyAction`.
 fn parse_fk_action(action: Option<&str>) -> SeaFkAction {
-    match action.unwrap_or("NO ACTION").to_uppercase().as_str() {
-        "CASCADE" => SeaFkAction::Cascade,
-        "SET NULL" => SeaFkAction::SetNull,
-        "SET DEFAULT" => SeaFkAction::SetDefault,
-        "RESTRICT" => SeaFkAction::Restrict,
-        _ => SeaFkAction::NoAction,
+    match ForeignKeyAction::parse(action) {
+        ForeignKeyAction::Cascade => SeaFkAction::Cascade,
+        ForeignKeyAction::SetNull => SeaFkAction::SetNull,
+        ForeignKeyAction::SetDefault => SeaFkAction::SetDefault,
+        ForeignKeyAction::Restrict => SeaFkAction::Restrict,
+        ForeignKeyAction::NoAction => SeaFkAction::NoAction,
     }
 }
 
@@ -257,7 +278,19 @@ impl MigrationOpExt for MigrationOp {
                 create.table(Alias::new(&table.name));
 
                 for field in &table.fields {
-                    create.col(field_to_column_def(field, dialect));
+                    create.col(field_to_column_def(
+                        field,
+                        dialect,
+                        table.primary_key.as_deref(),
+                    ));
+                }
+                if let Some(columns) = table.primary_key.as_ref().filter(|k| !k.is_empty()) {
+                    table.validate_key(columns)?;
+                    let mut constraint = SeaIndex::create();
+                    for name in columns {
+                        constraint.col(Alias::new(name));
+                    }
+                    create.primary_key(&mut constraint);
                 }
 
                 let mut sql = vec![build_sql!(create, dialect)];
@@ -293,8 +326,21 @@ impl MigrationOpExt for MigrationOp {
                 dialect
             )]),
 
-            MigrationOp::AddColumn { table, field } => {
-                let col = field_to_column_def(field, dialect);
+            MigrationOp::AlterPrimaryKey {
+                table,
+                new,
+                effects,
+                ..
+            } => primary_key::alter(table, Some(new), effects.as_ref()),
+            MigrationOp::DropPrimaryKey { table, effects, .. } => {
+                primary_key::alter(table, None, effects.as_ref())
+            }
+            MigrationOp::AddColumn {
+                table,
+                field,
+                defer_primary_key,
+            } => {
+                let col = field_to_column_def(field, dialect, defer_primary_key.then_some(&[][..]));
                 Ok(vec![build_sql!(
                     SeaTable::alter().table(Alias::new(table)).add_column(col),
                     dialect
@@ -304,13 +350,23 @@ impl MigrationOpExt for MigrationOp {
             MigrationOp::DropColumn {
                 table,
                 field,
-                field_def: _,
-            } => Ok(vec![build_sql!(
-                SeaTable::alter()
-                    .table(Alias::new(table))
-                    .drop_column(Alias::new(field)),
-                dialect
-            )]),
+                drop_key_effects,
+                ..
+            } => {
+                let mut sql = vec![build_sql!(
+                    SeaTable::alter()
+                        .table(Alias::new(table))
+                        .drop_column(Alias::new(field)),
+                    dialect
+                )];
+                if let Some(effects) = drop_key_effects {
+                    let relax = primary_key::relax_nullability(table, &effects.relax_nullability);
+                    if !relax.is_empty() {
+                        sql.push(do_block(&format!("BEGIN\n{relax}END;")));
+                    }
+                }
+                Ok(sql)
+            }
 
             MigrationOp::RenameColumn {
                 table,
@@ -325,6 +381,8 @@ impl MigrationOpExt for MigrationOp {
             )]),
 
             MigrationOp::AlterColumn {
+                legacy_scalar_unique,
+                key_columns,
                 table,
                 old_field,
                 new_field,
@@ -351,63 +409,145 @@ impl MigrationOpExt for MigrationOp {
                             new_field.primary_key,
                         );
 
-                        if old_sql_type != new_sql_type {
-                            // ::text bridge — universal cast path (PG has no implicit text → enum).
-                            stmts.push(format!(
-                            "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" TYPE {} USING \"{}\"::text::{}",
-                            table, new_field.name, new_sql_type, new_field.name, new_sql_type
-                        ));
+                        let key = key_columns.as_deref().unwrap_or_default();
+                        let scalar_key = key == std::slice::from_ref(&old_field.name);
+                        let old_unique = old_field.independent_unique(key);
+                        let new_unique = new_field.independent_unique(key);
+                        let policy_changed =
+                            old_field.nulls_not_distinct != new_field.nulls_not_distinct;
+                        let historical_change = scalar_key
+                            && *legacy_scalar_unique
+                            && (old_field.unique != new_field.unique
+                                || (old_field.unique && policy_changed));
+                        let relation = ident(table);
+                        let column = ident(&new_field.name);
+
+                        if scalar_key
+                            && old_field.unique
+                            && (historical_change || !new_field.unique)
+                        {
+                            let cleanup =
+                                primary_key::reconcile_legacy_unique(table, &old_field.name, None);
+                            stmts.push(do_block(&format!(
+                                "DECLARE\n  legacy_policy boolean;\nBEGIN\n  LOCK TABLE {relation} IN ACCESS EXCLUSIVE MODE;\n{cleanup}END;"
+                            )));
+                        }
+                        if old_unique && (!new_unique || policy_changed) {
+                            let drop = primary_key::drop_unique(
+                                table,
+                                &new_field.name,
+                                Some(old_field.nulls_not_distinct),
+                            );
+                            stmts.push(do_block(&format!(
+                                "DECLARE\n  unique_names name[];\n  unique_name name;\nBEGIN\n  LOCK TABLE {relation} IN ACCESS EXCLUSIVE MODE;\n{drop}END;"
+                            )));
                         }
 
-                        if old_field.nullable != new_field.nullable {
-                            let null_action = if new_field.nullable {
+                        let old_storage = old_field.serial_storage_type();
+                        let new_storage = new_field.serial_storage_type();
+                        let old_serial = old_storage.is_some();
+                        let new_serial = new_storage.is_some();
+                        let reuse_sequence = new_serial && !old_serial;
+                        let restore_serial_default = new_serial
+                            && new_field.default.is_none()
+                            && (reuse_sequence || old_field.default.is_some());
+                        let old_type = old_storage.map_or(old_sql_type.as_str(), |storage| storage);
+                        let new_type = new_storage.map_or(new_sql_type.as_str(), |storage| storage);
+                        let type_changed = if old_serial || new_serial {
+                            !old_type.eq_ignore_ascii_case(new_type.trim())
+                        } else {
+                            old_type != new_type
+                        };
+                        let alter_type = type_changed.then(|| {
+                            // The text bridge also supports casts with no implicit path.
+                            format!(
+                                "ALTER TABLE {relation} ALTER COLUMN {column} TYPE {new_type} USING {column}::text::{new_type}"
+                            )
+                        });
+                        if new_serial && (reuse_sequence || type_changed || restore_serial_default)
+                        {
+                            // A downgrade can restore serial after the upgrade kept its sequence.
+                            let regclass = literal(&relation);
+                            let column_name = literal(&new_field.name);
+                            let error = literal(&format!(
+                                "column {table}.{} adds a sequence; use an explicit sequence migration",
+                                new_field.name
+                            ));
+                            let alter_type =
+                                alter_type.map_or_else(String::new, |sql| format!("  {sql};\n"));
+                            let resize = if type_changed || reuse_sequence {
+                                format!("  EXECUTE format('ALTER SEQUENCE %s AS {new_type}', owned_sequence);\n")
+                            } else {
+                                String::new()
+                            };
+                            let restore_default = if restore_serial_default {
+                                format!(
+                                    "  EXECUTE format('ALTER TABLE %s ALTER COLUMN %I SET DEFAULT pg_catalog.nextval(%L::pg_catalog.regclass)', {regclass}::regclass, {column_name}, owned_sequence);\n"
+                                )
+                            } else {
+                                String::new()
+                            };
+                            let body = format!(
+                                "DECLARE
+  owned_sequence regclass := pg_catalog.pg_get_serial_sequence({regclass}, ({column_name}::name)::text)::regclass;
+BEGIN
+  IF owned_sequence IS NULL THEN
+    RAISE EXCEPTION '%', {error};
+  END IF;
+{alter_type}{resize}{restore_default}END;"
+                            );
+                            stmts.push(do_block(&body));
+                        } else if let Some(alter_type) = alter_type {
+                            stmts.push(alter_type);
+                        }
+
+                        // PostgreSQL permits explicit nullability changes on a non-key serial.
+                        let nullable = |field: &FieldDef, serial| {
+                            if serial && !key.contains(&field.name) {
+                                field.nullable
+                            } else {
+                                field.physically_nullable(key)
+                            }
+                        };
+                        let old_nullable = nullable(old_field, old_serial);
+                        let new_nullable = nullable(new_field, new_serial);
+                        if old_nullable != new_nullable {
+                            let null_action = if new_nullable {
                                 "DROP NOT NULL"
                             } else {
                                 "SET NOT NULL"
                             };
                             stmts.push(format!(
-                                "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" {}",
-                                table, new_field.name, null_action
+                                "ALTER TABLE {relation} ALTER COLUMN {column} {null_action}"
                             ));
                         }
 
-                        if old_field.default != new_field.default {
+                        if !restore_serial_default
+                            && (reuse_sequence || old_field.default != new_field.default)
+                        {
                             if let Some(default) = &new_field.default {
                                 stmts.push(format!(
-                                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET DEFAULT {}",
-                                    table, new_field.name, default
+                                    "ALTER TABLE {relation} ALTER COLUMN {column} SET DEFAULT {default}"
                                 ));
                             } else {
                                 stmts.push(format!(
-                                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP DEFAULT",
-                                    table, new_field.name
+                                    "ALTER TABLE {relation} ALTER COLUMN {column} DROP DEFAULT"
                                 ));
                             }
                         }
 
-                        if old_field.unique != new_field.unique
-                            || (old_field.unique
-                                && new_field.unique
-                                && old_field.nulls_not_distinct != new_field.nulls_not_distinct)
-                        {
-                            // Named the way PostgreSQL names an inline UNIQUE,
-                            // so this finds what CREATE TABLE made (they
-                            // differ once the name needs shortening).
-                            let constraint = unique_constraint_name(table, &new_field.name);
-                            if old_field.unique {
-                                stmts.push(format!(
-                                    "ALTER TABLE \"{table}\" DROP CONSTRAINT \"{constraint}\""
-                                ));
-                            }
-                            if new_field.unique {
-                                stmts.push(format!(
-                                    "ALTER TABLE \"{}\" ADD CONSTRAINT \"{}\" {} (\"{}\")",
-                                    table,
-                                    constraint,
-                                    unique_clause(new_field),
-                                    new_field.name
-                                ));
-                            }
+                        if historical_change && new_field.unique {
+                            let name =
+                                ident(&oxyde_codec::unique_constraint_name(table, &new_field.name));
+                            stmts.push(format!(
+                                "ALTER TABLE {relation} ADD CONSTRAINT {name} {} ({column})",
+                                unique_clause(new_field),
+                            ));
+                        } else if new_unique && (!old_unique || policy_changed) {
+                            stmts.push(format!(
+                                "ALTER TABLE {relation} ADD {} ({column})",
+                                unique_clause(new_field),
+                            ));
                         }
 
                         Ok(stmts)

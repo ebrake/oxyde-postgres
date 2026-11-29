@@ -28,7 +28,7 @@ class SchemaState:
     canonical dictionary; use ``apply_operation`` to change the schema.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, track_retained_sequences: bool = False) -> None:
         from oxyde.core import SchemaReplay
 
         if not isinstance(SchemaReplay, type):
@@ -36,7 +36,11 @@ class SchemaState:
                 "The installed Rust core lacks SchemaReplay. Reinstall oxyde-postgres, "
                 "or run make build-core-dev in a source checkout."
             )
-        self._replay = SchemaReplay()
+        self._replay = (
+            SchemaReplay(track_retained_sequences=True)
+            if track_retained_sequences
+            else SchemaReplay()
+        )
         self._legacy: dict[tuple[str, str], dict[str, Any]] = {}
 
     @property
@@ -158,12 +162,27 @@ class SchemaState:
         snapshot: dict[str, Any] = json.loads(self._replay.snapshot_json())
         return snapshot
 
+    def require_squashable(self) -> None:
+        columns: list[tuple[str, str]] = self._replay.retained_sequence_columns()
+        if columns:
+            names = ", ".join(f"{table!r}.{column!r}" for table, column in columns)
+            raise MigrationReplayError(
+                f"Squashing cannot reproduce the owned sequences for {names}. "
+                "Keep the original migration history to preserve those sequences."
+            )
+
 
 def resolve_alter_column(
-    state: SchemaState, table: str, column: str, changes: dict[str, Any]
+    state: SchemaState,
+    table: str,
+    column: str,
+    changes: dict[str, Any],
+    key_columns: list[str] | None = None,
 ) -> dict[str, Any]:
     """Resolve an alteration, sharing the execute-mode unknown-column fallback."""
     op = {"type": "alter_column", "table": table, "column": column, "changes": changes}
+    if key_columns is not None:
+        op["key_columns"] = key_columns
     if state.get_field(table, column) is None:
         op["old_field"] = {
             "name": column,

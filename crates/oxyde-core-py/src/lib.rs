@@ -69,7 +69,7 @@
 //!
 //! # ABI Version
 //!
-//! `__abi_version__ = 3` exposed for Python-side compatibility checking.
+//! `__abi_version__ = 4` exposed for Python-side compatibility checking.
 
 // Use mimalloc as global allocator if feature enabled
 #[cfg(feature = "mimalloc")]
@@ -87,6 +87,7 @@ mod execute;
 mod listener;
 mod migration;
 mod pool;
+mod prefetch;
 mod result_rows;
 mod serialize;
 mod types;
@@ -94,7 +95,7 @@ mod types;
 use pyo3::prelude::*;
 
 /// ABI version for compatibility checking
-const ABI_VERSION: u32 = 3;
+const ABI_VERSION: u32 = 4;
 
 /// Python module definition
 #[pymodule(name = "_oxyde_core", gil_used = false)]
@@ -110,6 +111,9 @@ fn oxyde_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(execute::execute_rows, m)?)?;
     m.add_function(wrap_pyfunction!(execute::execute_rows_in_transaction, m)?)?;
     m.add_class::<result_rows::ResultRows>()?;
+    m.add_function(wrap_pyfunction!(prefetch::prefetch_distinct, m)?)?;
+    m.add_function(wrap_pyfunction!(prefetch::prefetch_reverse, m)?)?;
+    m.add_function(wrap_pyfunction!(prefetch::prefetch_many, m)?)?;
     m.add_function(wrap_pyfunction!(serialize::serialize_column_values, m)?)?;
     m.add_function(wrap_pyfunction!(serialize::serialize_filter_list, m)?)?;
     m.add_function(wrap_pyfunction!(pool::begin_transaction, m)?)?;
@@ -126,6 +130,7 @@ fn oxyde_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Migration functions
     m.add_class::<migration::SchemaReplay>()?;
+    m.add_class::<migration::ModelKeys>()?;
     m.add_function(wrap_pyfunction!(migration::migration_compute_diff, m)?)?;
     m.add_function(wrap_pyfunction!(migration::migration_to_sql, m)?)?;
     m.add_function(wrap_pyfunction!(migration::migration_validate_schema, m)?)?;

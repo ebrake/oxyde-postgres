@@ -62,7 +62,7 @@ def squash_migrations(
         return SquashResult(new_file=None)
 
     # Replay history per file, tracking raw-SQL and legacy-format usage
-    state = SchemaState()
+    state = SchemaState(track_retained_sequences=True)
     raw_sql_files: list[str] = []
     legacy_files: list[str] = []
 
@@ -78,6 +78,8 @@ def squash_migrations(
         if any(op_uses_legacy_fields(op) for op in operations):
             legacy_files.append(file.name)
         _apply_module_ops(state, file, operations)
+
+    state.require_squashable()
 
     # Final schema → create ops via the Rust diff (empty → state):
     # CreateTable operations come out topologically sorted by FK deps.

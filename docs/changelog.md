@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.7.0 — Composite PostgreSQL primary keys
+
+- Table models can declare an ordered database primary key with `Meta.primary_key`.
+  The scalar ORM identity and its generated sequence are preserved.
+- Migrations can create, replace, drop, replay, and reverse composite keys.
+  Generated migrations detach and restore tracked foreign keys around
+  replacement of their supporting primary key or unique index.
+- Composite-key models validate conflict targets against their declared unique
+  keys before executing an insert. Joins and prefetch can identify related
+  rows by an independently unique FK target.
+- This release bundles core ABI 4 with the Python package.
+
+### Prefetch benchmarks
+
+The Rust core deduplicates prefetch keys and groups related rows in batches.
+PostgreSQL resolves matches when key equality depends on the database, such
+as with case-insensitive text collations.
+
+The table compares end-to-end median wall time on local PostgreSQL 18 with
+CPython 3.15.2 on macOS arm64. Both variants used the same optimized extension
+and warm connection. Each result is the median of ten alternating timed
+runs per variant after warm-up. The before column uses the Python grouping
+from PR #39 at `648ac43a`.
+
+Each parent had 40 related rows. The many-to-many workload projected both
+junction keys and attached links to 20 shared targets. Text-key timings
+include the joins that let PostgreSQL match keys under the database's
+equality rules. The text fixture used a deterministic collation.
+
+| Key type | Prefetch | Parents | Related rows | Before | After |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Integer | Reverse foreign key | 50 | 2,000 | 2.33 ms | 2.11 ms |
+| Integer | Reverse foreign key | 1,000 | 40,000 | 32.77 ms | 29.61 ms |
+| Integer | Many-to-many | 50 | 2,000 | 2.16 ms | 1.85 ms |
+| Integer | Many-to-many | 1,000 | 40,000 | 23.35 ms | 17.00 ms |
+| Text | Reverse foreign key | 50 | 2,000 | 2.47 ms | 2.64 ms |
+| Text | Reverse foreign key | 1,000 | 40,000 | 36.30 ms | 37.64 ms |
+| Text | Many-to-many | 50 | 2,000 | 2.44 ms | 2.71 ms |
+| Text | Many-to-many | 1,000 | 40,000 | 27.85 ms | 26.91 ms |
+
 ## 0.6.1 — Query performance and raw SQL validation
 
 ### IN filters and many-to-many prefetch

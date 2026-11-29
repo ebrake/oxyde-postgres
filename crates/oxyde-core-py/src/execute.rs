@@ -856,6 +856,7 @@ mod tests {
             table: "authors".into(),
             source_column: "author_id".into(),
             target_column: "author_pk".into(),
+            target_default_collation: false,
             pk_column: None,
             result_prefix: "author".into(),
             columns: vec![
@@ -920,6 +921,7 @@ mod tests {
                 table: "authors".into(),
                 source_column: "author_id".into(),
                 target_column: "id".into(),
+                target_default_collation: false,
                 pk_column: None,
                 result_prefix: "author".into(),
                 columns: vec![
@@ -957,6 +959,7 @@ mod tests {
                 table: "authors".into(),
                 source_column: "author_tags".into(),
                 target_column: "tags".into(),
+                target_default_collation: false,
                 pk_column: Some("author_pk".into()),
                 result_prefix: "author".into(),
                 columns: vec![

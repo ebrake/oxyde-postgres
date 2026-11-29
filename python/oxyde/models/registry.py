@@ -88,11 +88,27 @@ def _finalize_model(model: type[Model]) -> bool:
 
     # Step 4: Cache PK field
     if model._db_meta.pk_field is None:
-        for field_name, meta in model._db_meta.field_metadata.items():
-            if meta.primary_key:
+        for field_name, field_meta in model._db_meta.field_metadata.items():
+            if field_meta.primary_key:
                 model._db_meta.pk_field = field_name
-                model._db_meta.pk_column = meta.db_column
+                model._db_meta.pk_column = field_meta.db_column
                 break
+
+    meta = model._db_meta
+    meta._model = model
+    if meta.primary_key_fields is not None:
+        from oxyde.models.metadata import is_column_field
+
+        mapped = []
+        for name in meta.primary_key_fields:
+            field = meta.field_metadata.get(name)
+            if field is None or not is_column_field(field):
+                raise ValueError(
+                    f"{model.__qualname__}.Meta.primary_key: {name!r} is not a stored model field"
+                )
+            mapped.append(field.db_column)
+        meta.primary_key = tuple(mapped)
+        _ = meta.key_descriptor
 
     return True
 
@@ -104,9 +120,24 @@ def finalize_pending() -> None:
     Models that can't be finalized (forward refs not yet available) stay in
     _PENDING_MODELS and are retried on next class definition.
     """
-    for model in list(_PENDING_MODELS):
-        if _finalize_model(model):
-            _PENDING_MODELS.discard(model)
+    error = None
+    while _PENDING_MODELS:
+        finalized = False
+        for model in list(_PENDING_MODELS):
+            try:
+                if _finalize_model(model):
+                    _PENDING_MODELS.discard(model)
+                    finalized = True
+            except (ValueError, TypeError, RuntimeError) as exc:
+                unregister_table(model)
+                if error is None:
+                    error = exc
+                else:
+                    error.add_note(f"{_model_key(model)} was unregistered: {exc}")
+        if not finalized:
+            break
+    if error is not None:
+        raise error
 
 
 def register_table(model: type[Model], *, overwrite: bool = False) -> None:

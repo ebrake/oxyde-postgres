@@ -227,6 +227,28 @@ class TestMigrationGenerator:
         assert 'on_delete="CASCADE"' in content
         assert 'ctx.drop_foreign_key("posts", "fk_posts_author")' in content
 
+    @pytest.mark.parametrize("op_type", ["add_foreign_key", "drop_foreign_key"])
+    def test_generate_foreign_key_with_null_actions(self, tmp_path: Path, op_type: str):
+        fk = {
+            "name": "fk_posts_author",
+            "columns": ["author_id"],
+            "ref_table": "users",
+            "ref_columns": ["id"],
+            "on_delete": None,
+            "on_update": None,
+        }
+        operation = {
+            "type": op_type,
+            "table": "posts",
+            "name": fk["name"],
+            "fk" if op_type == "add_foreign_key" else "fk_def": fk,
+        }
+
+        filepath = generate_migration_file([operation], tmp_path, "author_fk")
+        content = filepath.read_text()
+        assert 'on_delete="NO ACTION"' in content
+        assert 'on_update="NO ACTION"' in content
+
 
 # =============================================================================
 # Replay Tests

@@ -9,12 +9,87 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from oxyde import Field, Model
 from oxyde.core import migration_compute_diff
 from oxyde.migrations.extract import extract_current_schema
-from oxyde.migrations.replay import replay_migrations
+from oxyde.migrations.generator import generate_migration_file
+from oxyde.migrations.replay import MigrationReplayError, replay_migrations
 from oxyde.migrations.squash import squash_migrations
 from oxyde.models.registry import unregister_table
+
+
+def test_squash_preserves_replacement_foreign_key(tmp_path):
+    class Parent(Model):
+        id: int = Field(db_pk=True)
+
+        class Meta:
+            is_table = True
+
+    class Child(Model):
+        id: int = Field(db_pk=True)
+        parent: Parent | None = Field(default=None, db_on_delete="CASCADE")
+
+        class Meta:
+            is_table = True
+
+    old = extract_current_schema()
+    old_json = json.dumps(old)
+    initial = json.loads(migration_compute_diff('{"version": 1, "tables": {}}', old_json))
+    generate_migration_file(initial, tmp_path, "initial")
+
+    [fk] = old["tables"]["child"]["foreign_keys"]
+    fk["on_delete"] = "SET NULL"
+    replacement = json.loads(migration_compute_diff(old_json, json.dumps(old)))
+    assert [op["type"] for op in replacement] == ["drop_foreign_key", "add_foreign_key"]
+    generate_migration_file(replacement, tmp_path, "change_delete_rule")
+
+    assert squash_migrations(tmp_path).new_file is not None
+    squashed = replay_migrations(str(tmp_path))
+    assert squashed["tables"]["child"]["foreign_keys"] == [fk]
+
+
+@pytest.mark.parametrize("default", [None, "42"])
+@pytest.mark.parametrize("ending", ["rename", "drop", "restore"])
+def test_squash_checks_surviving_sequences_from_serial_conversions(
+    tmp_path, default, ending
+):
+    field = {
+        "name": "id",
+        "column_type": {"kind": "big_integer"},
+        "nullable": False,
+        "primary_key": True,
+        "unique": False,
+    }
+    initial = tmp_path / "0001_initial.py"
+    initial.write_text(
+        f"depends_on = None\ndef upgrade(ctx):\n"
+        f"    ctx.create_table('readings', [{field!r}])\n"
+    )
+    change = tmp_path / "0002_integer.py"
+    end = {
+        "rename": "    ctx.rename_table('readings', 'events')\n"
+        "    ctx.rename_column('events', 'id', 'event_id')\n",
+        "drop": "    ctx.drop_table('readings')\n"
+        f"    ctx.create_table('readings', [{dict(field, db_type='INTEGER')!r}])\n",
+        "restore": "    ctx.alter_column('readings', 'id', db_type=None, default=None)\n",
+    }[ending]
+    change.write_text(
+        f"depends_on = '0001_initial'\ndef upgrade(ctx):\n"
+        f"    ctx.alter_column('readings', 'id', db_type='INTEGER', default={default!r})\n"
+        + end
+    )
+    snapshot = replay_migrations(str(tmp_path))
+    if ending == "rename":
+        original = {p.name: p.read_bytes() for p in (initial, change)}
+        with pytest.raises(MigrationReplayError, match=r"owned sequences for 'events'\.'event_id'"):
+            squash_migrations(tmp_path)
+        assert {p.name: p.read_bytes() for p in tmp_path.glob("*.py")} == original
+        assert replay_migrations(str(tmp_path)) == snapshot
+    else:
+        assert squash_migrations(tmp_path).new_file is not None
+        assert replay_migrations(str(tmp_path)) == snapshot
 
 LEGACY_0001 = '''"""Legacy-format migration (python_type field dicts)."""
 

@@ -258,6 +258,7 @@ class QueryManager(Generic[TModel]):
         """Insert or return the conflicting row in one statement on PostgreSQL 19+.
 
         ``conflict`` is a field name or a sequence of field names. They must be
+        declared on the model when its database primary key is composite. They must be
         the columns of a non-deferrable unique constraint or of a non-partial
         unique index over plain columns. ``values`` accepts declared field
         names, not lookups. ``defaults`` overrides matching keys in the
@@ -445,6 +446,7 @@ class QueryManager(Generic[TModel]):
 
     async def upsert(self, *args: Any, **kwargs: Any) -> Any:
         """Not implemented yet."""
+        # Future upsert and bulk conflict APIs must use validate_conflict_target.
         raise ManagerError("upsert() is not implemented yet")
 
 

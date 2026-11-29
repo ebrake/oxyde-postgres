@@ -116,13 +116,24 @@ def _operation_to_python(op: dict[str, Any], indent: str = "    ") -> str:
             f"{indent}ctx.require_manual({_python_repr(message)})"
         )
 
+    elif op_type in ("alter_primary_key", "drop_primary_key"):
+        key_args = [repr(op["table"])]
+        if op_type == "alter_primary_key":
+            key_args.append(repr(op["new"]))
+        if op.get("effects") is not None:
+            key_args.append(f"_effects={op['effects']!r}")
+        return f"{indent}ctx.{op_type}({', '.join(key_args)})"
+
     elif op_type == "create_table":
         table = op["table"]
         tname = table["name"]
         # Use consistent indentation for all kwargs
         inner_indent = len(indent) + 4
 
-        lines = [f"{indent}ctx.create_table(", f'{indent}    "{tname}",']
+        lines = [
+            f"{indent}ctx.create_table(",
+            f"{indent}    {json.dumps(tname, ensure_ascii=False)},",
+        ]
 
         fields_repr = _python_repr(table["fields"], indent=inner_indent)
         lines.append(f"{indent}    fields={fields_repr},")
@@ -139,6 +150,8 @@ def _operation_to_python(op: dict[str, Any], indent: str = "    ") -> str:
             checks_repr = _python_repr(checks, indent=inner_indent)
             lines.append(f"{indent}    checks={checks_repr},")
 
+        if table.get("primary_key") is not None:
+            lines.append(f"{indent}    primary_key={table['primary_key']!r},")
         lines.append(f"{indent})")
         return "\n".join(lines)
 
@@ -150,7 +163,8 @@ def _operation_to_python(op: dict[str, Any], indent: str = "    ") -> str:
 
     elif op_type == "add_column":
         field_repr = _python_repr(op["field"])
-        return f'{indent}ctx.add_column("{op["table"]}", {field_repr})'
+        defer = ", defer_primary_key=True" if op.get("defer_primary_key") else ""
+        return f'{indent}ctx.add_column("{op["table"]}", {field_repr}{defer})'
 
     elif op_type == "drop_column":
         return f'{indent}ctx.drop_column("{op["table"]}", "{op["field"]}")'
@@ -170,6 +184,8 @@ def _operation_to_python(op: dict[str, Any], indent: str = "    ") -> str:
             column = new_field["name"]
             changes = {}
 
+            if old_field.get("primary_key") != new_field.get("primary_key"):
+                changes["primary_key"] = new_field["primary_key"]
             # Compare fields and build changes dict
             if old_field.get("column_type") != new_field.get("column_type"):
                 changes["column_type"] = new_field.get("column_type")
@@ -198,6 +214,8 @@ def _operation_to_python(op: dict[str, Any], indent: str = "    ") -> str:
             column = op["column"]
             changes = op.get("changes", {})
 
+        if op.get("key_columns") is not None:
+            changes = {**changes, "_key_columns": op["key_columns"]}
         ch_repr = ", ".join(f"{k}={_python_repr(v)}" for k, v in changes.items())
         return f'{indent}ctx.alter_column("{op["table"]}", "{column}", {ch_repr})'
 
@@ -212,8 +230,8 @@ def _operation_to_python(op: dict[str, Any], indent: str = "    ") -> str:
         fk = op["fk"]
         columns_repr = repr(fk["columns"])
         ref_columns_repr = repr(fk["ref_columns"])
-        on_delete = fk.get("on_delete", "NO ACTION")
-        on_update = fk.get("on_update", "NO ACTION")
+        on_delete = fk.get("on_delete") or "NO ACTION"
+        on_update = fk.get("on_update") or "NO ACTION"
         return (
             f"{indent}ctx.add_foreign_key(\n"
             f'{indent}    "{op["table"]}",\n'
@@ -372,12 +390,31 @@ def generate_migration_file(
                 f"    )\n"
                 f"    ctx.require_manual({_python_repr(message)})"
             )
+        elif op_type in ("alter_primary_key", "drop_primary_key"):
+            previous = op.get("old")
+            reverse_key = {
+                "type": "alter_primary_key" if previous else "drop_primary_key",
+                "table": op["table"],
+                "new": previous,
+                "effects": op.get("reverse_effects"),
+            }
+            downgrade_lines.append(_operation_to_python(reverse_key))
         elif op_type == "create_table":
-            downgrade_lines.append(f'    ctx.drop_table("{op["table"]["name"]}")')
+            downgrade_lines.append(
+                f"    ctx.drop_table({json.dumps(op['table']['name'], ensure_ascii=False)})"
+            )
         elif op_type == "drop_table":
             # Reverse drop_table by recreating the table from stored structure
             table_def = op.get("table")
-            if table_def:
+            if table_def and (
+                table_def.get("primary_key") is not None
+                or table_def.get("foreign_keys")
+                or table_def.get("checks")
+            ):
+                downgrade_lines.append(
+                    _operation_to_python({"type": "create_table", "table": table_def})
+                )
+            elif table_def:
                 fields_repr = _python_repr(table_def["fields"], indent=8 + 11)
                 indexes = table_def.get("indexes", [])
                 tname = table_def["name"]
@@ -406,8 +443,11 @@ def generate_migration_file(
             field_def = op.get("field_def")
             if field_def:
                 field_repr = _python_repr(field_def)
+                defer = (
+                    ", defer_primary_key=True" if op.get("defer_primary_key") else ""
+                )
                 downgrade_lines.append(
-                    f'    ctx.add_column("{op["table"]}", {field_repr})'
+                    f'    ctx.add_column("{op["table"]}", {field_repr}{defer})'
                 )
             else:
                 downgrade_lines.append(
@@ -459,20 +499,10 @@ def generate_migration_file(
             # Reverse drop_foreign_key by recreating the FK from stored definition
             fk_def = op.get("fk_def")
             if fk_def:
-                columns_repr = repr(fk_def["columns"])
-                ref_columns_repr = repr(fk_def["ref_columns"])
-                on_delete = fk_def.get("on_delete", "NO ACTION")
-                on_update = fk_def.get("on_update", "NO ACTION")
                 downgrade_lines.append(
-                    f"    ctx.add_foreign_key(\n"
-                    f'        "{op["table"]}",\n'
-                    f'        "{fk_def["name"]}",\n'
-                    f"        {columns_repr},\n"
-                    f'        "{fk_def["ref_table"]}",\n'
-                    f"        {ref_columns_repr},\n"
-                    f'        on_delete="{on_delete}",\n'
-                    f'        on_update="{on_update}",\n'
-                    f"    )"
+                    _operation_to_python(
+                        {"type": "add_foreign_key", "table": op["table"], "fk": fk_def}
+                    )
                 )
             else:
                 t, n = op["table"], op["name"]

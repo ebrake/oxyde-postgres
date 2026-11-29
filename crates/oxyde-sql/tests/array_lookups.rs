@@ -298,6 +298,7 @@ fn qualified_column_type_wins_over_same_named_base_column() {
         table: "authors".into(),
         source_column: "author_id".into(),
         target_column: "id".into(),
+        target_default_collation: false,
         pk_column: None,
         result_prefix: "author".into(),
         columns: vec![JoinColumn {
@@ -348,6 +349,7 @@ fn joined_select_qualifies_the_array_column() {
         table: "authors".into(),
         source_column: "author_id".into(),
         target_column: "id".into(),
+        target_default_collation: false,
         pk_column: None,
         result_prefix: "author".into(),
         columns: vec![JoinColumn {

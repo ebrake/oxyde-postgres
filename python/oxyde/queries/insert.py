@@ -19,7 +19,11 @@ from typing import TYPE_CHECKING, Any
 
 from oxyde._msgpack import msgpack
 from oxyde.core import ir
-from oxyde.models.metadata import is_column_field
+from oxyde.models.metadata import (
+    db_column_for,
+    is_column_field,
+    validate_conflict_target,
+)
 from oxyde.queries.base import (
     SupportsExecute,
     _build_bind_types,
@@ -69,12 +73,23 @@ class InsertQuery:
         clone._values = {}
         return clone
 
+    def _identity_conflict_target(self) -> str:
+        column = _primary_key_meta(self.model_class).db_column
+        if self.model_class._db_meta.has_composite_key:
+            try:
+                validate_conflict_target(self.model_class, [column])
+            except ValueError as exc:
+                raise ValueError(
+                    f"{exc}. Use objects.create() to insert or declare db_unique=True on the scalar identity for singleton upserts."
+                ) from exc
+        return column
+
     def on_conflict_update(
         self, update_fields: Iterable[str], values: dict[str, Any] | None = None
     ) -> InsertQuery:
         """On primary-key conflict, assign proposed columns and explicit values."""
         clone = self._clone()
-        pk_column = _primary_key_meta(self.model_class).db_column
+        pk_column = self._identity_conflict_target()
         update_columns = _map_values_to_columns(
             self.model_class, dict.fromkeys(update_fields)
         )
@@ -94,7 +109,11 @@ class InsertQuery:
         if isinstance(fields, str):
             fields = [fields]
         clone = self._clone()
-        columns = _map_values_to_columns(self.model_class, dict.fromkeys(fields))
+        columns = [db_column_for(self.model_class, field) for field in fields]
+        if self.model_class._db_meta.has_composite_key:
+            validate_conflict_target(self.model_class, columns)
+        else:
+            columns = list(dict.fromkeys(columns))
         clone._on_conflict = {
             "columns": list(columns),
             "action": "select",
@@ -118,7 +137,7 @@ class InsertQuery:
     def on_conflict_do_nothing(self) -> InsertQuery:
         """Skip the insert when the primary key already exists."""
         clone = self._clone()
-        pk_column = _primary_key_meta(self.model_class).db_column
+        pk_column = self._identity_conflict_target()
         clone._on_conflict = {"columns": [pk_column], "action": "nothing"}
         return clone
 
@@ -192,7 +211,17 @@ class InsertQuery:
             if not self._values:
                 raise ValueError("INSERT query requires at least one column/value pair")
 
-            # Fetch the complete inserted row for models with a primary key.
+            if (
+                pk_column is None
+                and on_conflict is not None
+                and on_conflict["action"] == "select"
+                and model_class._db_meta.primary_key
+            ):
+                # OLD.<column> distinguishes an inserted row from an existing row.
+                # Every component of the physical key is non-null in an existing row.
+                pk_column = model_class._db_meta.primary_key[0]
+
+            # Fetch the complete inserted row when a returning column is available.
             return ir.build_insert_ir(
                 table=table_name,
                 values=self._serialize_values(self._values, columns, fallback),
@@ -200,7 +229,8 @@ class InsertQuery:
                 bind_types=bind_types,
                 model=_model_key(model_class),
                 pk_column=pk_column,
-                returning=pk_column is not None,
+                returning=pk_column is not None
+                or bool(model_class._db_meta.primary_key),
                 on_conflict=on_conflict,
             )
 
