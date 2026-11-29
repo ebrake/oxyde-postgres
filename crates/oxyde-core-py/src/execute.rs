@@ -356,7 +356,8 @@ fn reconcile_destination(
         (Some(Encoding::IntegerSum), _) | (None, AggregateOp::Count) => Some(Kind::Int),
         (Some(Encoding::Float), _) => Some(Kind::Float),
         (None, AggregateOp::Min | AggregateOp::Max) => match spec {
-            Some(Spec::BigInteger | Spec::Timedelta) => Some(Kind::Int),
+            Some(Spec::BigInteger) => Some(Kind::Int),
+            Some(Spec::Timedelta) => Some(Kind::Timedelta),
             Some(Spec::Double) => Some(Kind::Float),
             Some(Spec::Decimal { .. }) => Some(Kind::Decimal),
             Some(Spec::DateTime | Spec::DateTimeUtc) => Some(Kind::DateTime),
@@ -988,7 +989,7 @@ mod tests {
 
     #[test]
     fn aggregate_result_encodings_follow_model_destination_kinds() {
-        use AggregateOp::{Avg, Count, Max, Sum};
+        use AggregateOp::{Avg, Count, Max, Min, Sum};
         use ColumnTypeSpec as Spec;
         use DestinationKind as Kind;
         use ResultEncoding as Encoding;
@@ -1024,6 +1025,8 @@ mod tests {
             ),
             (Max, Spec::Date, Some(Kind::DateTime), Some(Encoding::Wire)),
             (Max, Spec::Date, Some(Kind::Date), None),
+            (Min, Spec::Timedelta, Some(Kind::Timedelta), None),
+            (Max, Spec::Timedelta, Some(Kind::Timedelta), None),
             (Count, Spec::BigInteger, Some(Kind::Decimal), None),
             (Avg, Spec::BigInteger, None, Some(Encoding::Float)),
         ];

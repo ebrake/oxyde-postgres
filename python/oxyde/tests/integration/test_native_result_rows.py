@@ -11,7 +11,7 @@ import pytest_asyncio
 from pydantic import BeforeValidator, Json, field_validator
 from pydantic_core import core_schema
 
-from oxyde import Avg, Field, Max, Model, Sum, atomic
+from oxyde import Avg, Field, Max, Min, Model, Sum, atomic
 from oxyde.core.ir import build_delete_ir
 from oxyde.core.types import TYPE_REGISTRY, TypeDescriptor
 from oxyde.db import AsyncTransaction
@@ -409,6 +409,50 @@ async def test_integer_average_keeps_postgres_precision_for_decimal_model_fields
         assert_typed_equal(model.mean, Decimal(expected["mean"]))
         [row] = await query.values("mean").all(client=client)
         assert_typed_equal(row["mean"], float(expected["mean"]))
+
+
+@pytest.mark.asyncio
+async def test_duration_extrema_reach_model_validators_as_timedeltas(db):
+    class DurationResult(Model):
+        duration: timedelta | None = None
+        shortest: timedelta | None = None
+        longest: timedelta | None = None
+
+        @field_validator("shortest", "longest", mode="before")
+        @classmethod
+        def require_duration(cls, value):
+            assert value is None or isinstance(value, timedelta)
+            return value
+
+        class Meta:
+            is_table = True
+            table_name = "native_duration_extrema"
+
+    register_table(DurationResult, overwrite=True)
+    await execute_raw(
+        "CREATE TABLE native_duration_extrema (duration bigint, shortest bigint, longest bigint)",
+        client=db,
+    )
+    query = DurationResult.objects.annotate(shortest=Min("duration"), longest=Max("duration"))
+    clients = (db, BytesOnlyClient(db))
+    for client in clients:
+        [row] = await query.all(client=client)
+        assert row.shortest is None and row.longest is None
+
+    await execute_raw(
+        "INSERT INTO native_duration_extrema (duration) VALUES (-1), (1500001)", client=db
+    )
+    for client in clients:
+        [row] = await query.all(client=client)
+        assert row.shortest == timedelta(microseconds=-1)
+        assert row.longest == timedelta(microseconds=1_500_001)
+
+    micros = 2**53 + 1
+    await execute_raw(
+        "INSERT INTO native_duration_extrema (duration) VALUES ($1)", [micros], client=db
+    )
+    [row] = await query.all(client=db)
+    assert row.longest == timedelta(microseconds=micros)
 
 
 @pytest.mark.asyncio
