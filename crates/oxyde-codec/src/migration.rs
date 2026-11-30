@@ -5,6 +5,7 @@
 //! reason: single home for every serialized contract. SQL rendering for
 //! `MigrationOp` lives in oxyde-sql; diff computation in oxyde-migrate.
 
+mod hypertable;
 mod keys;
 pub use keys::{
     primary_key_name, validate_key_columns, validate_model_key, KeyEffects, UniqueKeys,
@@ -718,9 +719,26 @@ pub struct CheckDef {
     pub expression: String,
 }
 
+/// One range dimension. The data migration option only affects conversion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HypertableDef {
+    pub time_column: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub migrate_data: bool,
+}
+
+impl HypertableDef {
+    #[must_use]
+    pub fn semantically_eq(&self, other: &Self) -> bool {
+        self.time_column == other.time_column
+    }
+}
+
 /// Table definition in schema
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TableDef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypertable: Option<HypertableDef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_key: Option<Vec<String>>,
     pub name: String,
@@ -868,7 +886,7 @@ impl Snapshot {
     /// Declared requirements plus known extension types and index operator classes.
     #[must_use]
     pub fn required_extensions(&self) -> BTreeSet<ExtensionName> {
-        let mut required = self.extensions.clone();
+        let mut required = self.hypertable_extensions();
         for table in self.tables.values() {
             let types = table
                 .fields
@@ -921,6 +939,7 @@ impl Snapshot {
         }
         for table in &tables {
             let table_name = table.name.as_str();
+            self.validate_hypertable(table)?;
             let key = table.effective_key();
             if table.primary_key.is_some() {
                 validate_model_key(
@@ -1010,7 +1029,16 @@ impl Snapshot {
 
     /// Serialize to JSON
     pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string_pretty(self)
+        let required = self.hypertable_extensions();
+        let mut with_extensions;
+        let snapshot = if required == self.extensions {
+            self
+        } else {
+            with_extensions = self.clone();
+            with_extensions.extensions = required;
+            &with_extensions
+        };
+        serde_json::to_string_pretty(snapshot)
             .map_err(|e| MigrateError::SerializationError(e.to_string()))
     }
 
@@ -1035,6 +1063,18 @@ pub struct EnumFieldRef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MigrationOp {
+    ConvertToHypertable {
+        table: String,
+        #[serde(flatten)]
+        definition: HypertableDef,
+    },
+    SetHypertableState {
+        table: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old: Option<HypertableDef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new: Option<HypertableDef>,
+    },
     EnsureExtension {
         name: ExtensionName,
     },

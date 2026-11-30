@@ -78,7 +78,7 @@ from oxyde.exceptions import (
     OxydeError,
     UniqueViolationError,
 )
-from oxyde.models import Check, Field, Index, Model
+from oxyde.models import Check, Field, Hypertable, Index, Model
 from oxyde.queries import (
     Avg,
     Coalesce,
@@ -126,6 +126,7 @@ __all__ = [
     "drop_tables",
     "Field",
     "Index",
+    "Hypertable",
     "Check",
     "Query",
     "QueryManager",

@@ -15,8 +15,8 @@ pub use replay::{apply_operation, resolve_operation, RetainedSequences};
 
 // Contract types re-exported for convenience (canonical home: oxyde-codec).
 pub use oxyde_codec::{
-    CheckDef, EnumFieldRef, ExtensionName, FieldDef, ForeignKeyDef, IndexDef, IndexKey,
-    MigrateError, MigrationOp, Snapshot, TableDef,
+    CheckDef, EnumFieldRef, ExtensionName, FieldDef, ForeignKeyDef, HypertableDef, IndexDef,
+    IndexKey, MigrateError, MigrationOp, Snapshot, TableDef,
 };
 
 pub type Result<T> = std::result::Result<T, MigrateError>;

@@ -53,3 +53,40 @@ def postgres_database_url(postgres_url):
     with psycopg2.connect(postgres_url) as conn:
         with conn.cursor() as cursor:
             cursor.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+@pytest.fixture(scope="session")
+def timescale_url():
+    """Disposable PG18 TimescaleDB server. Override credentials must allow CREATEDB."""
+    configured = os.environ.get("OXYDE_TEST_TIMESCALE_URL")
+    if configured:
+        yield configured
+        return
+    from testcontainers.postgres import PostgresContainer
+
+    with PostgresContainer("timescale/timescaledb:2.32.1-pg18") as container:
+        host = container.get_container_host_ip()
+        port = container.get_exposed_port(5432)
+        yield f"postgresql://test:test@{host}:{port}/test"
+
+
+@pytest.fixture
+def new_timescale_database(timescale_url):
+    from contextlib import ExitStack
+    from urllib.parse import urlsplit, urlunsplit
+
+    with closing(psycopg2.connect(timescale_url)) as admin:
+        admin.autocommit = True
+        with admin.cursor() as cursor, ExitStack() as databases:
+            def create():
+                name = sql.Identifier("hypertable_" + uuid.uuid4().hex)
+                cursor.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(name))
+                databases.callback(cursor.execute, sql.SQL("DROP DATABASE {} WITH (FORCE)").format(name))
+                return urlunsplit(urlsplit(timescale_url)._replace(path="/" + name.string))
+
+            yield create
+
+
+@pytest.fixture
+def timescale_database_url(new_timescale_database):
+    return new_timescale_database()

@@ -67,18 +67,19 @@ The integer `id` still gets its own sequence. Use model field names in
 `Meta.primary_key`, including the stored synthetic field for a foreign key.
 Oxyde maps these names to database columns in the declared order.
 
-A model can declare this key without a `db_pk`. A fully loaded instance then
-uses the insert path on `save()`. A partially loaded instance cannot be
-saved, and `delete()` and `refresh()` require a scalar identity. Use a
-filtered queryset to update or delete a specific row. When supplied, the
-`db_pk` field must belong to the declared key. Existing-row `save()`, `delete()`
-and `bulk_update()` use only the scalar identity in their filters.
-Repeated identity values can update or delete several rows and can make
-`refresh()` ambiguous. Bulk insert matches returned identities as scalars,
-so partial returns can leave repeated keys unmatched.
+Existing-row `save()`, `delete()`, and `refresh()` match the current values
+of every key field. Include all key fields when loading a partial projection
+for these methods. With no scalar `db_pk`, `save()` inserts newly constructed
+instances and updates instances loaded from or already saved to the database.
+A successful instance delete makes a subsequent `save()` insert again.
+`model_copy()` starts without this stored-row tracking.
+When supplied, the `db_pk` field must belong to the declared key. A
+defaulted scalar `db_pk` upserts using every column of the composite key.
+`bulk_update()` still filters by the scalar identity. Bulk insert matches
+returned identities as scalars, so partial returns can leave repeated keys
+unmatched.
 
-For instance methods to identify exactly one row, declare `db_unique=True`
-on the identity. Otherwise use the original values of every component:
+To target a row by its original key values, use a filtered queryset.
 
 ```python
 await Reading.objects.filter(id=reading.id, observed_at=original_time).update(value=3.5)
@@ -406,7 +407,7 @@ class User(Model):
 
 ### save()
 
-`save()` chooses the database operation from the primary key's state.
+`save()` chooses the database operation from the scalar primary key's state.
 
 | Primary key | Operation |
 | --- | --- |
@@ -422,6 +423,7 @@ receives `is_create=True` only if a row was inserted.
 Use `objects.create()` to insert a row with an explicit primary key.
 `objects.create(instance=obj)` populates the passed instance in place and
 returns that same object.
+For composite keys, see [Composite database primary keys](#composite-database-primary-keys).
 
 Model queries such as `select("name")` also load the primary key. Saving a
 partially loaded instance updates the fields that were loaded or assigned,
@@ -631,3 +633,49 @@ and ty.
 - [Fields](fields.md) — Complete field reference
 - [Queries](queries.md) — Query your models
 - [Relations](relations.md) — Foreign keys and joins
+
+## TimescaleDB hypertables
+
+Declare one range dimension on a stored model field. The model below keeps a
+scalar, sequence-generated identity and uses both columns as its database key.
+
+```python
+from datetime import datetime
+from oxyde import Field, Hypertable, Model
+
+
+class Reading(Model):
+    id: int | None = Field(default=None, db_pk=True)
+    observed_at: datetime = Field(db_type="TIMESTAMPTZ")
+    value: float
+
+    class Meta:
+        is_table = True
+        hypertable = Hypertable("observed_at", primary_key=("id", "observed_at"))
+```
+
+Use model field names in the declaration, including when a field has a
+custom `db_column`. Omitting `primary_key` uses `Meta.primary_key` or the
+existing field key. Supplying both declarations requires the same column
+order. The effective PostgreSQL primary key and every unique field or index
+must include the dimension as a column key. This applies to partial and
+expression indexes. A predicate or function using the dimension does not
+satisfy the requirement. Date, timestamp (with or without time zone), and
+integer storage types are supported. The dimension must be physically nonnull.
+
+A sequence supplies scalar IDs. Rows can still share an ID across times.
+Instance updates through `save()`, as well as `delete()` and `refresh()`,
+match the full key using the instance's current values. See
+[Composite database primary keys](#composite-database-primary-keys) for insert
+and upsert behavior. For queryset deletes, filter by both key values,
+for example `await Reading.objects.filter(id=row_id, observed_at=at).delete()`.
+Adding singleton uniqueness on `id` would exclude the dimension and is
+invalid. A foreign key between an ordinary table and a hypertable must
+reference an eligible unique key. Oxyde rejects relationships between
+hypertables, including self-references.
+
+Oxyde disables TimescaleDB's default time index so every model index is declared
+and tracked. If the primary key starts with another column and your queries
+filter by time, declare an index on the time column with `db_index=True` or
+`Index`. This API covers one time dimension. Compression, retention, and further
+dimensions require separate database management.

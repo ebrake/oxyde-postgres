@@ -552,7 +552,12 @@ def _validate_db_rows(
     track_pk = schemas.has_provenance and (
         pk is None or not all(pk in row for row in rows)
     )
-    if owned and (schemas.can_replace or model.__new__ is not object.__new__):
+    meta = model._db_meta
+    track_persisted = meta.has_composite_key and meta.pk_field is None
+    built_by_id = None
+    if (owned or track_persisted) and (
+        schemas.can_replace or model.__new__ is not object.__new__
+    ):
         built: list[Model] = []
         token = _BUILT.set(built)
         try:
@@ -563,14 +568,27 @@ def _validate_db_rows(
         finally:
             _BUILT.reset(token)
         # Keep strong references so these IDs remain valid during stamping.
-        return models, {id(instance): instance for instance in built}
-    models = cast(list[TModel], schemas.validate(rows, many=True, track_pk=track_pk))
-    return (models, None) if owned else models
+        built_by_id = {id(instance): instance for instance in built}
+    else:
+        models = cast(
+            list[TModel], schemas.validate(rows, many=True, track_pk=track_pk)
+        )
+    if track_persisted:
+        for instance in models:
+            if built_by_id is None or id(instance) in built_by_id:
+                instance._mark_row_persisted()
+    return (models, built_by_id) if owned else models
 
 
 def _validate_db_row(
     model: type[TModel], row: dict[str, Any], *, track_private: bool = False
 ) -> TModel:
+    if (
+        not track_private
+        and model._db_meta.has_composite_key
+        and model._db_meta.pk_field is None
+    ):
+        return _validate_db_rows(model, [row])[0]
     schemas = _database_schemas(model)
     pk = schemas.pk_field
     track_pk = schemas.has_provenance and (pk is None or pk not in row)

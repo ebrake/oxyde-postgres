@@ -28,6 +28,7 @@ fn sample_field(name: &str) -> FieldDef {
 
 fn sample_table() -> TableDef {
     TableDef {
+        hypertable: None,
         primary_key: None,
         name: "users".into(),
         fields: vec![
@@ -63,6 +64,7 @@ fn sample_table() -> TableDef {
 
 fn table_with_fields(name: &str, fields: &[&str]) -> TableDef {
     TableDef {
+        hypertable: None,
         primary_key: None,
         name: name.into(),
         fields: fields.iter().map(|field| sample_field(field)).collect(),
@@ -98,6 +100,7 @@ fn enum_spec(values: &[&str]) -> ColumnTypeSpec {
 
 fn enum_table(values: &[&str]) -> TableDef {
     TableDef {
+        hypertable: None,
         primary_key: None,
         name: "posts".into(),
         fields: vec![
@@ -477,6 +480,7 @@ fn test_compute_diff_emits_manual_enum_alter_for_value_removal() {
 fn test_postgres_create_table_with_fk_as_alter() {
     // PostgreSQL should have FK constraints as separate ALTER TABLE
     let table = TableDef {
+        hypertable: None,
         primary_key: None,
         name: "posts".into(),
         fields: vec![FieldDef {
@@ -578,6 +582,7 @@ fn test_compute_diff_detects_alter_column() {
     // Create old snapshot with a table
     let mut old = Snapshot::new();
     let old_table = TableDef {
+        hypertable: None,
         primary_key: None,
         name: "users".into(),
         fields: vec![
@@ -620,6 +625,7 @@ fn test_compute_diff_detects_alter_column() {
     // Create new snapshot with modified email field
     let mut new_snapshot = Snapshot::new();
     let new_table = TableDef {
+        hypertable: None,
         primary_key: None,
         name: "users".into(),
         fields: vec![
@@ -1402,6 +1408,7 @@ fn test_compute_diff_emits_create_tables_in_topological_order() {
             });
         }
         TableDef {
+            hypertable: None,
             primary_key: None,
             name: name.to_string(),
             fields: vec![FieldDef {
@@ -1457,6 +1464,7 @@ fn test_compute_diff_rejects_cyclic_foreign_keys() {
     // a → b → a cycle
     fn table_with_fk(name: &str, ref_table: &str) -> TableDef {
         TableDef {
+            hypertable: None,
             primary_key: None,
             name: name.to_string(),
             fields: vec![FieldDef {
@@ -1517,6 +1525,7 @@ fn test_compute_diff_emits_drop_tables_in_reverse_topological_order() {
             });
         }
         TableDef {
+            hypertable: None,
             primary_key: None,
             name: name.to_string(),
             fields: vec![FieldDef {
@@ -1604,6 +1613,7 @@ fn cyclic_table(name: &str, fk_refs: &[(&str, &str)]) -> TableDef {
         });
     }
     TableDef {
+        hypertable: None,
         primary_key: None,
         name: name.to_string(),
         fields,
@@ -3034,4 +3044,48 @@ fn a_new_table_rejects_an_unknown_key_column_during_diff() {
         .unwrap_err()
         .to_string()
         .contains("absent"));
+}
+
+#[test]
+fn hypertable_compatibility_order_and_conversion_policy() {
+    let mut initial = Snapshot::new();
+    let mut t = table_with_fields("sensor", &["id", "at"]);
+    t.fields[0].primary_key = true;
+    t.fields[1].column_type = ColumnTypeSpec::BigInteger;
+    let bytes = serde_json::to_string(&t).unwrap();
+    assert!(!bytes.contains("hypertable"));
+    assert_eq!(
+        serde_json::to_string(&serde_json::from_str::<TableDef>(&bytes).unwrap()).unwrap(),
+        bytes
+    );
+    initial.add_table(t.clone());
+    t.primary_key = Some(vec!["id".into(), "at".into()]);
+    t.hypertable = Some(oxyde_codec::HypertableDef {
+        time_column: "at".into(),
+        migrate_data: true,
+    });
+    let mut target = Snapshot::new();
+    target.add_table(t.clone());
+    let ops = compute_diff(&initial, &target).unwrap();
+    assert!(matches!(
+        ops.as_slice(),
+        [
+            MigrationOp::EnsureExtension { .. },
+            MigrationOp::AlterPrimaryKey { .. },
+            MigrationOp::ConvertToHypertable { .. }
+        ]
+    ));
+    let mut state = initial;
+    for op in ops {
+        oxyde_migrate::apply_operation(&mut state, &op).unwrap();
+    }
+    t.hypertable.as_mut().unwrap().migrate_data = false;
+    target.add_table(t.clone());
+    assert!(compute_diff(&state, &target).unwrap().is_empty());
+    t.fields[0].unique = true;
+    target.add_table(t);
+    assert!(compute_diff(&state, &target)
+        .unwrap_err()
+        .to_string()
+        .contains("sensor_id_key"));
 }

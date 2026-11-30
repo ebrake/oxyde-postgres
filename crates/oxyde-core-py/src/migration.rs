@@ -191,6 +191,12 @@ impl SchemaReplay {
         result.map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
+    fn validate_hypertables(&self) -> PyResult<()> {
+        self.state
+            .validate_hypertables()
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
     fn retained_sequence_columns(&self) -> Vec<(&str, &str)> {
         self.retained_sequences
             .iter()

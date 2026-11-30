@@ -110,6 +110,7 @@ from oxyde.models.field import Field, OxydeFieldInfo
 from oxyde.models.metadata import (
     ColumnMeta,
     ForeignKeyInfo,
+    Hypertable,
     ModelMeta,
     RelationDescriptorBase,
     RelationInfo,
@@ -360,6 +361,9 @@ def _synthetic_fk_type(
 class Model(BaseModel, metaclass=OxydeModelMeta):
     """Base class for Oxyde ORM models."""
 
+    # Pydantic copies its own storage, so model_copy() starts without this slot.
+    __slots__ = ("_row_persisted",)
+
     model_config = ConfigDict(
         ignored_types=(RelationDescriptorBase,),
         # Application input accepts both aliases and field names.
@@ -602,6 +606,7 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
             "schema",
             "comment",
             "primary_key",
+            "hypertable",
             "indexes",
             "unique_together",
             "constraints",
@@ -632,6 +637,14 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
                     "Meta.primary_key cannot contain duplicate field names"
                 )
             primary_key = tuple(primary_key)
+        hypertable = meta_dict.get("hypertable")
+        if "hypertable" in meta_dict:
+            if not is_table or not isinstance(hypertable, Hypertable):
+                raise TypeError(
+                    "Meta.hypertable requires a Hypertable declaration on a table model"
+                )
+            if primary_key is None:
+                primary_key = hypertable.primary_key
         raw_extensions = meta_dict.get("extensions", ())
         if not isinstance(raw_extensions, (tuple, list)):
             raise TypeError("Meta.extensions must be a tuple or list of strings")
@@ -654,6 +667,7 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
             schema=meta_dict.get("schema"),
             comment=meta_dict.get("comment"),
             primary_key_fields=primary_key,
+            hypertable=hypertable,
             indexes=indexes,
             unique_together=unique_together,
             constraints=constraints,
@@ -1144,11 +1158,52 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
     # Instance Methods
     # =========================================================================
 
+    def _instance_key_filter(self, operation: str) -> dict[str, Any]:
+        meta = type(self)._db_meta
+        if meta.has_composite_key:
+            return self._composite_key_filter(operation)
+        pk_field = meta.pk_field
+        if not pk_field:
+            raise ManagerError(f"{operation}() requires a primary key")
+        pk_value = getattr(self, pk_field)
+        if pk_value is None:
+            raise ManagerError(
+                f"{operation}() requires the instance to have a primary key value"
+            )
+        return {pk_field: pk_value}
+
+    def _composite_key_filter(self, operation: str) -> dict[str, Any]:
+        meta = type(self)._db_meta
+        assert meta.primary_key is not None
+        key_fields = meta.primary_key_fields or tuple(
+            meta.reverse_column_map.get(column, column) for column in meta.primary_key
+        )
+        values = {name: getattr(self, name, PydanticUndefined) for name in key_fields}
+        fields_set = self.model_fields_set
+        if any(
+            not _pk_is_set(value)
+            or (isinstance(fields_set, _LoadedFieldsSet) and name not in fields_set)
+            for name, value in values.items()
+        ):
+            raise ManagerError(
+                f"{operation}() requires the instance to have all primary key values "
+                f"({', '.join(key_fields)})"
+            )
+        return values
+
+    def _not_found_for_key(self, key: dict[str, Any]) -> NotFoundError:
+        identity = ", ".join(f"{field}={value}" for field, value in key.items())
+        return NotFoundError(f"{type(self).__name__} with {identity} not found")
+
     def _mark_pk_persisted(self) -> None:
         """Record that this instance's primary key identifies a stored row."""
+        self._mark_row_persisted()
         pk_field = type(self)._db_meta.pk_field
         if pk_field and _pk_is_set(getattr(self, pk_field, PydanticUndefined)):
             self.__pydantic_fields_set__.add(pk_field)
+
+    def _mark_row_persisted(self) -> None:
+        object.__setattr__(self, "_row_persisted", True)
 
     def _refresh_db_fields(self, hydrated: Model) -> None:
         """Apply returned fields and reconcile locally loaded relations."""
@@ -1170,6 +1225,7 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
             self.model_fields_set | loaded,
         )
         self._reconcile_fk_columns(loaded)
+        self._mark_row_persisted()
 
     @classmethod
     def _resolve_update_columns(
@@ -1203,7 +1259,8 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
     ) -> Self:
         model_class = type(self)
         manager = model_class.objects
-        pk_field = model_class._db_meta.pk_field
+        meta = model_class._db_meta
+        pk_field = meta.pk_field
         pk_value = getattr(self, pk_field, PydanticUndefined) if pk_field else None
         pk_is_set = _pk_is_set(pk_value)
         fields_set = self.model_fields_set
@@ -1213,7 +1270,11 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
                 f"{model_class.__name__} instances built from aggregate query results "
                 "cannot be saved"
             )
-        if partial and (not pk_is_set or pk_field not in fields_set):
+        if (
+            partial
+            and not meta.has_composite_key
+            and (not pk_is_set or pk_field not in fields_set)
+        ):
             raise ManagerError(
                 f"A partially loaded {model_class.__name__} without its primary key "
                 "cannot be saved"
@@ -1221,6 +1282,17 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
         pk_was_explicit = pk_field is not None and pk_field in fields_set
         pk_defaulted = pk_field is not None and pk_is_set and not pk_was_explicit
         is_create = not pk_is_set or pk_defaulted
+        key_filter: dict[str, Any] = {}
+        if meta.has_composite_key and (
+            partial
+            or not is_create
+            or (pk_field is None and getattr(self, "_row_persisted", False))
+        ):
+            key_filter = self._composite_key_filter("save")
+            is_create = False
+        elif not is_create:
+            assert pk_field is not None
+            key_filter = {pk_field: pk_value}
 
         def discard_generated_pk_tracking() -> None:
             if is_create and pk_field is not None and not pk_was_explicit:
@@ -1259,10 +1331,9 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
 
         inserted = False
         if not is_create:
-            assert pk_field is not None
             if fields is None:
                 fields = set(model_class.model_fields)
-            fields.discard(pk_field)
+            fields.difference_update(key_filter)
             _prepare_fk_columns(self, fields)
             values = _dump_update_data(self, fields)
             if not values:
@@ -1272,12 +1343,11 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
                 )
                 return self
 
-            rows = await manager.filter(**{pk_field: pk_value}).update(
+            rows = await manager.filter(**key_filter).update(
                 returning=True, client=client, using=using, **values
             )
             if not rows:
-                cls_name = self.__class__.__name__
-                raise NotFoundError(f"{cls_name} with {pk_field}={pk_value} not found")
+                raise self._not_found_for_key(key_filter)
             self._refresh_db_fields(rows[0])
         else:
             try:
@@ -1304,23 +1374,25 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
         client: SupportsExecute | None = None,
         using: str | None = None,
     ) -> int:
-        manager = self.__class__.objects
-        pk_field = self.__class__._db_meta.pk_field
-        if not pk_field:
-            raise ManagerError("delete() requires a primary key")
-        pk_value = getattr(self, pk_field)
-        if pk_value is None:
-            raise ManagerError(
-                "delete() requires the instance to have a primary key value"
-            )
+        manager = type(self).objects
+        key_filter = self._instance_key_filter("delete")
 
         # Call pre_delete hook
         await self.pre_delete()
 
         # Use Manager.filter().delete() for deleting
-        affected = await manager.filter(**{pk_field: pk_value}).delete(
-            client=client, using=using
-        )
+        affected = await manager.filter(**key_filter).delete(client=client, using=using)
+        if affected:
+            object.__setattr__(self, "_row_persisted", False)
+            meta = type(self)._db_meta
+            if (
+                meta.has_composite_key
+                and meta.pk_field is None
+                and isinstance(self.model_fields_set, _LoadedFieldsSet)
+            ):
+                object.__setattr__(
+                    self, "__pydantic_fields_set__", set(self.model_fields_set)
+                )
 
         # Call post_delete hook
         await self.post_delete()
@@ -1352,19 +1424,16 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
             # ... time passes, data may have changed ...
             await user.refresh()  # Reload from DB
         """
-        pk_field = self.__class__._db_meta.pk_field
-        if not pk_field:
-            raise ManagerError("refresh() requires a primary key")
-        pk_value = getattr(self, pk_field)
-        if pk_value is None:
-            raise ManagerError(
-                "refresh() requires the instance to have a primary key value"
+        model_class = type(self)
+        key_filter = self._instance_key_filter("refresh")
+        try:
+            refreshed = await model_class.objects.filter(**key_filter).get(
+                client=client, using=using
             )
-
-        # Fetch fresh data from DB
-        refreshed = await self.__class__.objects.get(
-            client=client, using=using, **{pk_field: pk_value}
-        )
+        except NotFoundError:
+            if model_class._db_meta.has_composite_key:
+                raise self._not_found_for_key(key_filter) from None
+            raise
 
         # Update all DB fields from the refreshed instance (skip virtual relations)
         for field_name in type(self).model_fields:
@@ -1378,6 +1447,7 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
                 self, "__pydantic_fields_set__", set(self.model_fields_set)
             )
 
+        self._mark_row_persisted()
         return self
 
 

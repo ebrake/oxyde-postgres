@@ -117,6 +117,7 @@ class SchemaState:
             table = op["table"]
             self.tables[table["name"]] = {
                 "name": table["name"],
+                **({"hypertable": dict(table["hypertable"])} if "hypertable" in table else {}),
                 **({"primary_key": list(table["primary_key"])} if "primary_key" in table else {}),
                 "fields": list(table["fields"]),
                 "indexes": list(table.get("indexes", [])),
@@ -124,6 +125,19 @@ class SchemaState:
                 "checks": list(table.get("checks", [])),
                 "comment": table.get("comment"),
             }
+
+        elif op_type in ("convert_to_hypertable", "set_hypertable_state"):
+            table = self.tables.get(op["table"])
+            if table is not None:
+                definition = op.get("new")
+                if op_type == "convert_to_hypertable":
+                    definition = {"time_column": op["time_column"]}
+                    if op.get("migrate_data"):
+                        definition["migrate_data"] = True
+                if definition is None:
+                    table.pop("hypertable", None)
+                else:
+                    table["hypertable"] = dict(definition)
 
         elif op_type in ("alter_primary_key", "drop_primary_key"):
             table = self.tables.get(op["table"])
@@ -172,6 +186,8 @@ class SchemaState:
                 for field in self.tables[table_name]["fields"]:
                     if field["name"] == old_name:
                         table = self.tables[table_name]
+                        if table.get("hypertable", {}).get("time_column") == old_name:
+                            table["hypertable"]["time_column"] = new_name
                         if "primary_key" in table:
                             table["primary_key"] = [new_name if c == old_name else c for c in table["primary_key"]]
                         field["name"] = new_name

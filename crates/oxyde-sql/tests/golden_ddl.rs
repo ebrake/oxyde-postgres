@@ -123,6 +123,7 @@ impl FieldDefExt for FieldDef {
 
 fn table(name: &str, fields: Vec<FieldDef>) -> TableDef {
     TableDef {
+        hypertable: None,
         primary_key: None,
         name: name.into(),
         fields,
@@ -1062,6 +1063,29 @@ fn composite_primary_key() {
     snap(
         "composite_primary_key",
         &[MigrationOp::CreateTable { table: def }],
+        ALL_DIALECTS,
+    );
+}
+
+#[test]
+fn hypertable() {
+    let mut def = table(
+        "readings",
+        vec![field("id", S::BigInteger).pk(), field("at", S::DateTimeUtc)],
+    );
+    def.primary_key = Some(vec!["id".into(), "at".into()]);
+    def.hypertable = Some(oxyde_codec::HypertableDef {
+        time_column: "at".into(),
+        migrate_data: false,
+    });
+    snap(
+        "hypertable",
+        &[
+            MigrationOp::EnsureExtension {
+                name: "timescaledb".to_owned().try_into().unwrap(),
+            },
+            MigrationOp::CreateTable { table: def },
+        ],
         ALL_DIALECTS,
     );
 }

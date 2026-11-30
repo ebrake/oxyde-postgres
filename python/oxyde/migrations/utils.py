@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from oxyde._msgpack import msgpack
+
+
+def migration_file_sort_key(path: Path) -> tuple[int, str]:
+    prefix = re.match(r"[0-9]+", path.name)
+    return (int(prefix[0]) if prefix else sys.maxsize, path.name)
+
+
+def list_migration_files(migrations_dir: str | Path) -> list[Path]:
+    """List numbered migrations in numeric order, breaking ties by filename."""
+    return sorted(Path(migrations_dir).glob("[0-9]*.py"), key=migration_file_sort_key)
 
 
 def validate_dialect(dialect: str) -> None:

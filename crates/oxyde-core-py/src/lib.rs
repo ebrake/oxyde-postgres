@@ -69,7 +69,7 @@
 //!
 //! # ABI Version
 //!
-//! `__abi_version__ = 4` exposed for Python-side compatibility checking.
+//! `__abi_version__ = 5` exposed for Python-side compatibility checking.
 
 // Use mimalloc as global allocator if feature enabled
 #[cfg(feature = "mimalloc")]
@@ -95,7 +95,7 @@ mod types;
 use pyo3::prelude::*;
 
 /// ABI version for compatibility checking
-const ABI_VERSION: u32 = 4;
+const ABI_VERSION: u32 = 5;
 
 /// Python module definition
 #[pymodule(name = "_oxyde_core", gil_used = false)]

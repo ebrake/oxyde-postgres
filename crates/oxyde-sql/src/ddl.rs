@@ -5,6 +5,7 @@
 //! structure (CREATE/ALTER/DROP TABLE, indexes, foreign keys) uses sea-query
 //! for dialect-specific syntax and identifier quoting.
 
+mod hypertable;
 mod primary_key;
 
 fn ident(value: &str) -> String {
@@ -237,7 +238,11 @@ impl MigrationOpExt for MigrationOp {
         match self {
             // ExtensionName validation excludes double quotes, so plain quoting is safe.
             MigrationOp::EnsureExtension { name } => {
-                Ok(vec![format!("CREATE EXTENSION IF NOT EXISTS \"{name}\"")])
+                let mut commands = vec![format!("CREATE EXTENSION IF NOT EXISTS \"{name}\"")];
+                if name.as_str() == "timescaledb" {
+                    commands.push(hypertable::preflight());
+                }
+                Ok(commands)
             }
             MigrationOp::RemoveExtensionRequirement { .. } => Ok(Vec::new()),
             MigrationOp::DropExtension { name } => {
@@ -271,9 +276,15 @@ impl MigrationOpExt for MigrationOp {
                 crate::spec_sql::quote_sql_string(value)
             )]),
 
-            MigrationOp::AlterEnumType { .. } => Ok(Vec::new()),
+            MigrationOp::AlterEnumType { .. } | MigrationOp::SetHypertableState { .. } => {
+                Ok(Vec::new())
+            }
+            MigrationOp::ConvertToHypertable { table, definition } => {
+                Ok(vec![hypertable::convert(table, definition)?])
+            }
 
             MigrationOp::CreateTable { table } => {
+                table.validate_dimension()?;
                 let mut create = SeaTable::create();
                 create.table(Alias::new(&table.name));
 
@@ -313,6 +324,9 @@ impl MigrationOpExt for MigrationOp {
                     }
                 }
 
+                if let Some(def) = &table.hypertable {
+                    sql.push(hypertable::convert(&table.name, def)?);
+                }
                 Ok(sql)
             }
 

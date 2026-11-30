@@ -441,6 +441,43 @@ fn order_generated_operations(operations: Vec<MigrationOp>) -> Result<Vec<Migrat
             }
         }
         match operation {
+            MigrationOp::ConvertToHypertable { table, .. } => {
+                for (i, other) in operations.iter().enumerate() {
+                    match other {
+                        MigrationOp::AlterPrimaryKey { table: t, .. }
+                        | MigrationOp::AddColumn { table: t, .. }
+                        | MigrationOp::DropColumn { table: t, .. }
+                        | MigrationOp::AlterColumn { table: t, .. }
+                        | MigrationOp::DropIndex { table: t, .. }
+                        | MigrationOp::CreateIndex { table: t, .. }
+                            if t == table =>
+                        {
+                            add_dependency(&mut prerequisites, i, after);
+                        }
+                        MigrationOp::DropForeignKey {
+                            table: t,
+                            fk_def: Some(fk),
+                            ..
+                        } if t == table || fk.ref_table == *table => {
+                            add_dependency(&mut prerequisites, i, after);
+                        }
+                        MigrationOp::AddForeignKey { fk, .. } if fk.ref_table == *table => {
+                            add_dependency(&mut prerequisites, after, i);
+                        }
+                        MigrationOp::CreateTable { table: t }
+                            if t.foreign_keys.iter().any(|fk| fk.ref_table == *table) =>
+                        {
+                            add_dependency(&mut prerequisites, after, i);
+                        }
+                        MigrationOp::DropTable { table: Some(t), .. }
+                            if t.foreign_keys.iter().any(|fk| fk.ref_table == *table) =>
+                        {
+                            add_dependency(&mut prerequisites, i, after);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             MigrationOp::CreateTable { table } => {
                 for fk in &table.foreign_keys {
                     for (before, candidate) in operations.iter().enumerate() {
@@ -688,6 +725,7 @@ pub fn compute_diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<MigrationOp>> 
     let mut column_changes = Vec::new();
     let mut dependency_adds = Vec::new();
     for table in new.tables.values() {
+        new.validate_hypertable(table)?;
         if let Some(key) = table.primary_key.as_ref().filter(|key| !key.is_empty()) {
             table.validate_key(key)?;
         }
@@ -697,7 +735,9 @@ pub fn compute_diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<MigrationOp>> 
 
     // Stable Kahn ordering takes the lowest ready index: extension operations
     // have no graph prerequisites and this position keeps them before even enums.
-    for name in new.extensions.difference(&old.extensions) {
+    let old_extensions = old.hypertable_extensions();
+    let new_extensions = new.hypertable_extensions();
+    for name in new_extensions.difference(&old_extensions) {
         ops.push(MigrationOp::EnsureExtension { name: name.clone() });
     }
 
@@ -770,6 +810,22 @@ pub fn compute_diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<MigrationOp>> 
     for name in modified {
         let new_table = &new.tables[name];
         if let Some(old_table) = old.tables.get(name) {
+            match (&old_table.hypertable, &new_table.hypertable) {
+                (None, Some(def)) => dependency_adds.push(MigrationOp::ConvertToHypertable {
+                    table: name.clone(),
+                    definition: def.clone(),
+                }),
+                (Some(old_def), new_def)
+                    if new_def.as_ref().is_none_or(|d| !old_def.semantically_eq(d)) =>
+                {
+                    dependency_drops.push(MigrationOp::SetHypertableState {
+                        table: name.clone(),
+                        old: Some(old_def.clone()),
+                        new: new_def.clone(),
+                    });
+                }
+                _ => {}
+            }
             let old_key = old_table.effective_key();
             let new_key = new_table.effective_key();
             if old_key != new_key {
@@ -1044,7 +1100,7 @@ pub fn compute_diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<MigrationOp>> 
 
     // As with enum drops, the final insertion position keeps requirement removals
     // after all schema changes without extension-specific graph edges.
-    for name in old.extensions.difference(&new.extensions) {
+    for name in old_extensions.difference(&new_extensions) {
         ops.push(MigrationOp::RemoveExtensionRequirement { name: name.clone() });
     }
 
