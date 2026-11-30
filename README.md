@@ -16,6 +16,10 @@ Oxyde for PostgreSQL is a PostgreSQL-focused fork of [Oxyde ORM](https://github.
 - Rust SQL generation, connection pooling, and execution.
 - Cache-disabled unnamed statements for PostgreSQL/PgBouncer, including cold custom-type decoding without replaying queries.
 
+- **0.7.0** adds composite primary keys, declarative TimescaleDB hypertables, and faster relationship prefetch. [Release notes](https://github.com/ebrake/oxyde-postgres/blob/main/docs/changelog.md#070--composite-primary-keys-and-timescaledb-hypertables).
+- **0.6.0** adds PostgreSQL notification subscriptions via `db.listen()` and builds native Python rows for ORM SELECTs in Rust. [Release notes](https://github.com/ebrake/oxyde-postgres/blob/main/docs/changelog.md#060--postgresql-notifications-and-native-select-rows).
+- **0.5.0** bundles the Rust extension with the ORM and adds PostgreSQL 19 support for scan I/O statistics and atomic get-or-create. [Release notes](https://github.com/ebrake/oxyde-postgres/blob/main/docs/changelog.md#050--bundled-rust-core-and-postgresql-19-features).
+
 Version **0.4.0** returns native Python values for PostgreSQL types such as `UUID`, `Decimal`, and `timedelta` in `values()`, `values_list()`, `fetch_all()`, and `fetch_rows()`. See the [upgrade notes](https://github.com/ebrake/oxyde-postgres/blob/main/docs/changelog.md#040--typed-postgresql-query-results).
 
 Version **0.3.3** automatically detects known PostgreSQL extension operator classes and column types (`db_type`), including pgvector types used by `hnsw` and `ivfflat` indexes. Use `Meta.extensions` for other requirements. Migrations install requirements before tables and indexes; removing a requirement or rolling back preserves the installed extension. Upgrading a 0.3.2 project with known extension usage adds a pending `ensure_extension` migration, which safely skips extensions already installed. Version 0.3.2 added expression and operator-class indexes, and 0.3.1 added scalar expressions. See the [model guide](https://github.com/ebrake/oxyde-postgres/blob/main/docs/guide/models.md) and [release notes](https://github.com/ebrake/oxyde-postgres/blob/main/docs/changelog.md).
