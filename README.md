@@ -7,13 +7,15 @@ Oxyde for PostgreSQL is a PostgreSQL-focused fork of [Oxyde ORM](https://github.
 ## Features
 
 - Pydantic v2 models with validation, type hints, and serialization.
-- Familiar `Model.objects.filter()` queries, joins, aggregates, and bulk operations.
+- Familiar `Model.objects.filter()` queries, joins, relationship prefetch, aggregates, and bulk operations.
 - Native PostgreSQL arrays, JSONB, enums, UUIDs, decimals, `RETURNING`, and row locks.
 - Array and JSON lookups: `contains`, `contained_by`, and `overlap`.
 - Async transactions with nested savepoints and public transaction-depth reporting.
 - PostgreSQL `LISTEN`/`NOTIFY` subscriptions on dedicated connections with `db.listen()`.
-- Schema migrations with PostgreSQL advisory locking and transactional DDL.
-- Rust SQL generation, connection pooling, and execution.
+- Composite primary keys and declarative TimescaleDB hypertables.
+- Schema migrations with extension management, PostgreSQL advisory locking, and transactional DDL.
+- Rust SQL generation, connection pooling, and native Python rows for ORM reads.
+- Atomic get-or-create and scan I/O statistics on PostgreSQL 19.
 - Cache-disabled unnamed statements for PostgreSQL/PgBouncer, including cold custom-type decoding without replaying queries.
 
 The fork also includes [typed array and JSON containment](https://github.com/ebrake/oxyde-postgres/blob/main/docs/guide/filtering.md#array-lookups), [NULLS NOT DISTINCT constraints](https://github.com/ebrake/oxyde-postgres/blob/main/docs/guide/models.md#unique-indexes-and-nulls), [Rust migration replay](https://github.com/ebrake/oxyde-postgres/blob/main/docs/guide/migrations.md#schema-replay), [transaction depth](https://github.com/ebrake/oxyde-postgres/blob/main/docs/guide/transactions.md#inspecting-transaction-depth), and [complete generated type stubs](https://github.com/ebrake/oxyde-postgres/blob/main/docs/guide/models.md#generated-type-stubs). The [connection guide](https://github.com/ebrake/oxyde-postgres/blob/main/docs/guide/connections.md#postgresql-settings) explains the patched driver's statement-cache and PgBouncer behavior.
@@ -22,15 +24,15 @@ The fork also includes [typed array and JSON containment](https://github.com/ebr
 
 - **0.7.0** — Composite primary keys, TimescaleDB hypertables, and faster prefetch.
 - **0.6.0** — PostgreSQL notifications via `db.listen()` and native Python rows for ORM reads.
-- **0.5.0** — Bundled Rust core, plus scan I/O stats and atomic get-or-create on PostgreSQL 19.
+- **0.5.0** — Bundled Rust core, scan I/O statistics, and atomic get-or-create on PostgreSQL 19.
+- **0.4.0** — Native Python values in projected queries and raw reads.
+- **0.3.3** — Automatic migration setup for known PostgreSQL extensions such as pgvector.
+- **0.3.2** — Expression and operator-class indexes.
+- **0.3.1** — Scalar expressions in queries.
+
+When upgrading to **0.4.0**, remove manual conversions around query results that now arrive as native Python values. Upgrading to **0.3.3** with known extensions adds an `ensure_extension` migration that skips extensions already installed.
 
 Read the full [changelog](https://github.com/ebrake/oxyde-postgres/blob/main/docs/changelog.md).
-
-### Earlier upgrade notes
-
-Version **0.4.0** returns native Python values for PostgreSQL types such as `UUID`, `Decimal`, and `timedelta` in `values()`, `values_list()`, `fetch_all()`, and `fetch_rows()`. See the [upgrade notes](https://github.com/ebrake/oxyde-postgres/blob/main/docs/changelog.md#040--typed-postgresql-query-results).
-
-Version **0.3.3** automatically detects known PostgreSQL extension operator classes and column types (`db_type`), including pgvector types used by `hnsw` and `ivfflat` indexes. Use `Meta.extensions` for other requirements. Migrations install requirements before tables and indexes; removing a requirement or rolling back preserves the installed extension. Upgrading a 0.3.2 project with known extension usage adds a pending `ensure_extension` migration, which safely skips extensions already installed. Version 0.3.2 added expression and operator-class indexes, and 0.3.1 added scalar expressions. See the [model guide](https://github.com/ebrake/oxyde-postgres/blob/main/docs/guide/models.md) and [release notes](https://github.com/ebrake/oxyde-postgres/blob/main/docs/changelog.md).
 
 ## Installation
 
