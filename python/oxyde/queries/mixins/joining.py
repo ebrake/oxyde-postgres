@@ -181,7 +181,12 @@ class JoiningMixin(Generic[TModel]):
                     for field, column in descriptor.columns
                 ],
             }
-            if (pk_column := descriptor.target_model._db_meta.pk_column) is not None:
+            meta = descriptor.target_model._db_meta
+            pk_column = meta.pk_column
+            if pk_column is not None and (
+                not meta.has_composite_key
+                or frozenset([pk_column]) in meta.unique_key_sets
+            ):
                 spec["pk_column"] = pk_column
             specs.append(spec)
         return specs

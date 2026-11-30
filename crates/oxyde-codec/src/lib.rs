@@ -64,8 +64,9 @@ pub mod migration;
 
 pub use extensions::{extension_for_opclass, extension_for_type, ExtensionName};
 pub use migration::{
-    unique_constraint_name, CheckDef, EnumFieldRef, FieldDef, ForeignKeyDef, IndexDef, IndexKey,
-    MigrateError, MigrationOp, Snapshot, TableDef,
+    primary_key_name, unique_constraint_name, validate_key_columns, validate_model_key, CheckDef,
+    EnumFieldRef, FieldDef, ForeignKeyDef, IndexDef, IndexKey, KeyEffects, MigrateError,
+    MigrationOp, Snapshot, TableDef, UniqueKeys,
 };
 
 /// Errors that can occur during IR serialization, deserialization, or validation.
@@ -331,6 +332,10 @@ pub struct JoinSpec {
     pub table: String,
     pub source_column: String,
     pub target_column: String,
+    /// Expose a second comparison column with the default collation.
+    /// Prefetch keeps the real key's collation for filters and projection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub target_default_collation: bool,
     pub result_prefix: String,
     pub columns: Vec<JoinColumn>,
     /// Database column of the related model's primary key.
@@ -909,6 +914,7 @@ mod tests {
             table: "parents".into(),
             source_column: "parent_id".into(),
             target_column: target_column.into(),
+            target_default_collation: false,
             pk_column: None,
             result_prefix: "parent".into(),
             columns: columns

@@ -7,7 +7,7 @@ Model.model_config - no sanitization needed.
 
 from __future__ import annotations
 
-from collections.abc import Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from functools import cache
 from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar
 from uuid import UUID
@@ -16,8 +16,10 @@ from pydantic import AliasChoices, AliasPath, TypeAdapter
 
 from oxyde._msgpack import msgpack
 from oxyde.core import ir
+from oxyde.core.wrapper import _prefetch_distinct, _prefetch_many, _prefetch_reverse
 from oxyde.exceptions import FieldLookupError, MultipleObjectsReturned, NotFoundError
 from oxyde.models.db_schema import _validate_db_row, _validate_db_rows
+from oxyde.models.metadata import ColumnMeta, ForeignKeyInfo
 from oxyde.models.registry import registered_tables
 from oxyde.models.utils import _AggregateFieldsSet, _LoadedFieldsSet, _unwrap_optional
 from oxyde.queries._result_set import (
@@ -42,6 +44,31 @@ if TYPE_CHECKING:
 
 
 TModel = TypeVar("TModel", bound="Model")
+
+
+def _prefetch_key(
+    model: type[Model], fk: ForeignKeyInfo | None, parents: Sequence[Model] = ()
+) -> ColumnMeta:
+    field = model._db_meta.field_metadata.get(fk.target_field) if fk else None
+    if not model._db_meta.has_composite_key:
+        if field is None:
+            field = _primary_key_meta(model)
+    elif (
+        field is None
+        or frozenset([field.db_column]) not in model._db_meta.unique_key_sets
+    ):
+        raise FieldLookupError(
+            f"Prefetch for {model.__name__} needs a foreign key referencing an individually unique field"
+        )
+    if parents and any(
+        isinstance(row.model_fields_set, _LoadedFieldsSet)
+        and field.name not in row.model_fields_set
+        for row in parents
+    ):
+        raise FieldLookupError(
+            f"Prefetch for {model.__name__} requires selecting {field.name!r}, the referenced foreign key field"
+        )
+    return field
 
 
 @cache
@@ -110,6 +137,139 @@ def _plain_link_adapter(
     if any(_unwrap_optional(t)[0] not in (int, str, UUID) for t in types):
         return None
     return _link_adapter(*types)
+
+
+def _needs_database_key(key: ColumnMeta, referencing: ColumnMeta | None) -> bool:
+    # Built-in integral and UUID keys have the same equality in PostgreSQL
+    # and Python. Text collations, arrays, and overridden types can differ.
+    return not (
+        key.python_type in (int, UUID)
+        and key.db_type is None
+        and referencing is not None
+        and referencing.python_type is key.python_type
+        and referencing.db_type is None
+    )
+
+
+def _collatable_prefetch_key(model: type[Model], key: ColumnMeta) -> bool:
+    spec = (model._db_meta.column_types or {}).get(key.db_column, {})
+    while spec.get("kind") == "array":
+        spec = spec["item"]
+    if spec.get("kind") in ("text", "string"):
+        return True
+    # Type overrides can include a collation or the extension type CITEXT.
+    if key.db_type:
+        storage = key.db_type.upper().strip().partition("(")[0].split()[0]
+        return storage.rstrip("[]") in {
+            "TEXT",
+            "CHAR",
+            "CHARACTER",
+            "VARCHAR",
+            "BPCHAR",
+            "CITEXT",
+            "NAME",
+        }
+    return False
+
+
+def _add_prefetch_key_join(
+    payload: dict[str, Any], column: str, model: type[Model], key: ColumnMeta
+) -> tuple[str, str]:
+    # Project only the actual key from the referenced row, beside the ordinary
+    # child/junction columns. The hydrated FK value remains the stored value.
+    taken = {name.split(".", 1)[0] for name in payload["cols"]}
+    taken.update(j["alias"] for j in payload.get("joins", ()))
+    taken.add(payload["table"].rsplit(".", 1)[-1])
+    taken.update(model.model_fields)
+    suffix = len(payload.get("joins", ()))
+    alias = f"_oxyde_prefetch_{suffix}"
+    while alias in taken:
+        suffix += 1
+        alias = f"_oxyde_prefetch_{suffix}"
+    ref = f"{alias}.{key.db_column}"
+    payload.setdefault("joins", []).append(
+        {
+            "path": alias,
+            "alias": alias,
+            "table": model.get_table_name(),
+            "source_column": column,
+            "target_column": key.db_column,
+            "target_default_collation": _collatable_prefetch_key(model, key),
+            "result_prefix": alias,
+            "columns": [{"field": key.name, "column": key.db_column}],
+        }
+    )
+    payload["project_joins"] = False
+    payload["cols"] = [*payload["cols"], ref]
+    payload.setdefault("output_labels", {})[ref] = alias
+    for map_name in ("column_types", "column_db_types", "bind_types"):
+        column_map = getattr(model._db_meta, map_name) or {}
+        if key.db_column in column_map:
+            kind = column_map[key.db_column]
+            payload[map_name] = {**(payload.get(map_name) or {}), ref: kind}
+            if map_name == "column_types":
+                payload[map_name][alias] = kind
+    if key.db_column in model._db_meta.model_wire_columns:
+        payload["text_labels"] = [*(payload.get("text_labels") or []), alias]
+    return ref, alias
+
+
+def _filter_prefetch_key(
+    payload: dict[str, Any],
+    ref: str,
+    model: type[Model],
+    key: ColumnMeta,
+    values: list[Any],
+) -> None:
+    # Bind through the referenced field's normal lookup/serialization path,
+    # and let PostgreSQL apply that column's equality semantics.
+    node = model.objects.filter(**{f"{key.name}__in": values})._build_filter_tree()
+    assert node is not None and node["type"] == "condition"
+    payload["filter_tree"] = {**node, "field": ref, "column": ref}
+
+
+@cache
+def _match_adapter(model: type[Model], field: str) -> TypeAdapter[list[Any]]:
+    annotation: Any = model.model_fields[field].annotation
+    return TypeAdapter(list[annotation | None])
+
+
+def _matched_values(
+    result: ResultSet, label: str | None, model: type[Model], key: ColumnMeta
+) -> list[Any] | None:
+    # A custom execution client can return a legacy projection without the
+    # sidecar. The native grouping then uses the original FK values.
+    if label is None or label not in result.columns:
+        return None
+    return _match_adapter(model, key.name).validate_python(
+        result.column(result.columns.index(label))
+    )
+
+
+def _hydrate_prefetch_rows(
+    model: type[Model], result: ResultSet, *labels: str | None
+) -> list[Model]:
+    rows = result.dicts(_remap_columns(result.columns, model))
+    for row in rows:
+        for label in labels:
+            if label is not None:
+                row.pop(label, None)
+    return _validate_db_rows(model, rows)
+
+
+def _attach_prefetch(
+    parents: Sequence[Model],
+    groups: list[list[Model]],
+    model: type[Model],
+    relation: str,
+) -> None:
+    descriptor = getattr(model, relation, None)
+    setter = getattr(descriptor, "__set__", None)
+    for parent, values in zip(parents, groups, strict=True):
+        if setter is not None:
+            setter(parent, list(values))
+        else:
+            parent.__dict__[relation] = list(values)
 
 
 def _remap_columns(columns: list[str], model_class: type[Model]) -> list[str]:
@@ -701,60 +861,58 @@ class ExecutionMixin(Generic[TModel]):
                 f"Relation '{relation_name}' is missing a remote_field definition"
             )
         target_model = _resolve_registered_model(relation.target)
-        parent_pk = _primary_key_meta(current_model)
-        parent_ids = [
-            getattr(parent, parent_pk.name)
-            for parent in parents
-            if getattr(parent, parent_pk.name, None) is not None
-        ]
-        unique_ids: list[Any] = []
-        seen: set[Any] = set()
-        for value in parent_ids:
-            if value not in seen:
-                seen.add(value)
-                unique_ids.append(value)
-
-        grouped: dict[Any, list[Model]] = {}
+        remote = target_model._db_meta.field_metadata.get(relation.remote_field)
+        if remote is not None and not remote.foreign_key:
+            link = target_model._db_meta.fk_links.get(remote.name)
+            if link:
+                remote = target_model._db_meta.field_metadata[link[0]]
+        parent_pk = _prefetch_key(
+            current_model, remote.foreign_key if remote else None, parents
+        )
+        unique_ids = _prefetch_distinct(parents, parent_pk.name)
+        fk_column = (
+            remote.foreign_key.column_name
+            if remote and remote.foreign_key
+            else relation.remote_field
+        )
+        children: list[Model] = []
+        matched_keys: list[Any] | None = None
         if unique_ids:
-            # Determine FK column: if remote_field is a virtual FK, use its db_column
-            fk_meta = target_model._db_meta.field_metadata.get(relation.remote_field)
-            if fk_meta and fk_meta.foreign_key:
-                fk_column = fk_meta.db_column  # e.g., "post_id"
-            else:
-                fk_column = relation.remote_field  # fallback for explicit columns
-
-            # Use Manager.filter() with __in lookup
-            filter_kwargs = {f"{fk_column}__in": unique_ids}
-            children: list[Model] = await target_model.objects.filter(
-                **filter_kwargs
-            ).all(client=client)
-            for child in children:
-                key = getattr(child, fk_column, None)
-                if key is None:
-                    continue
-                grouped.setdefault(key, []).append(child)
-
-        descriptor = getattr(current_model, relation_name, None)
-
-        for parent in parents:
-            parent_id = getattr(parent, parent_pk.name, None)
-            values = grouped.get(parent_id, [])
-            if descriptor is not None and hasattr(descriptor, "__set__"):
-                descriptor.__set__(parent, list(values))
-            else:
-                parent.__dict__[relation_name] = list(values)
-
-        if len(segments) > 1:
-            nested_children: list[Model] = [
-                child for collection in grouped.values() for child in collection
-            ]
-            if nested_children:
-                await self._prefetch_path(
-                    nested_children,
-                    client,
-                    segments[1:],
-                    target_model,
+            local_key = target_model._db_meta.field_metadata.get(fk_column)
+            if (
+                remote
+                and remote.foreign_key
+                and _needs_database_key(parent_pk, local_key)
+            ):
+                payload = target_model.objects._query()._build_ir(
+                    for_models=True, result_kinds=True
                 )
+                ref, label = _add_prefetch_key_join(
+                    payload, fk_column, current_model, parent_pk
+                )
+                _filter_prefetch_key(payload, ref, current_model, parent_pk, unique_ids)
+                result = await fetch_result(client, payload)
+                matched_keys = _matched_values(result, label, current_model, parent_pk)
+                children = _hydrate_prefetch_rows(target_model, result, label)
+            else:
+                children = await target_model.objects.filter(
+                    **{f"{fk_column}__in": unique_ids}
+                ).all(client=client)
+
+        attached, nested_groups = _prefetch_reverse(
+            parents,
+            parent_pk.name,
+            children,
+            fk_column,
+            len(segments) > 1,
+            matched_keys,
+        )
+        _attach_prefetch(parents, attached, current_model, relation_name)
+        if nested_groups:
+            nested_children = [child for group in nested_groups for child in group]
+            await self._prefetch_path(
+                nested_children, client, segments[1:], target_model
+            )
 
     async def _prefetch_m2m(
         self,
@@ -787,6 +945,7 @@ class ExecutionMixin(Generic[TModel]):
         target_model = _resolve_registered_model(relation.target)
 
         # Find FK fields in through model
+        source_fk = target_fk = None
         source_fk_column: str | None = None
         target_fk_column: str | None = None
         source_key = f".{source_model.__name__}"
@@ -795,8 +954,10 @@ class ExecutionMixin(Generic[TModel]):
         for meta in through_model._db_meta.field_metadata.values():
             if meta.foreign_key:
                 if meta.foreign_key.target.endswith(source_key):
+                    source_fk = meta.foreign_key
                     source_fk_column = meta.foreign_key.column_name
                 elif meta.foreign_key.target.endswith(target_key):
+                    target_fk = meta.foreign_key
                     target_fk_column = meta.foreign_key.column_name
 
         if source_fk_column is None or target_fk_column is None:
@@ -805,76 +966,83 @@ class ExecutionMixin(Generic[TModel]):
                 f"to both '{source_model.__name__}' and '{target_model.__name__}'"
             )
 
-        # Collect parent IDs
-        parent_pk = _primary_key_meta(source_model)
-        parent_ids = [
-            getattr(parent, parent_pk.name)
-            for parent in parents
-            if getattr(parent, parent_pk.name, None) is not None
-        ]
-        if not parent_ids:
+        parent_pk = _prefetch_key(source_model, source_fk, parents)
+        unique_ids = _prefetch_distinct(parents, parent_pk.name)
+        if not unique_ids:
             return
 
-        # Deduplicate
-        unique_ids: list[Any] = []
-        seen: set[Any] = set()
-        for value in parent_ids:
-            if value not in seen:
-                seen.add(value)
-                unique_ids.append(value)
-
-        # Query through table for links
-        # Use synthetic FK column names (e.g., "post_id", "tag_id") not relation names
-        filter_kwargs = {f"{source_fk_column}__in": unique_ids}
-        link_query = through_model.objects.filter(**filter_kwargs)
-        adapter = _plain_link_adapter(
-            through_model, source_fk_column, target_fk_column, client
+        target_pk = _prefetch_key(target_model, target_fk)
+        link_fields = (source_fk_column, target_fk_column)
+        source_match = _needs_database_key(
+            parent_pk, through_model._db_meta.field_metadata.get(source_fk_column)
         )
-        pairs: Iterable[tuple[Any, Any]]
-        if adapter is None:
-            links = await link_query.all(client=client)
-            target_keys = (getattr(link, target_fk_column, None) for link in links)
-            # Read the hydrated links again during grouping, after the target query.
-            pairs = (
-                (
-                    getattr(link, source_fk_column, None),
-                    getattr(link, target_fk_column, None),
-                )
-                for link in links
+        target_match = _needs_database_key(
+            target_pk, through_model._db_meta.field_metadata.get(target_fk_column)
+        )
+        adapter = _plain_link_adapter(through_model, *link_fields, client)
+        link_query = through_model.objects.filter(
+            **{f"{source_fk_column}__in": unique_ids}
+        )
+        projected = adapter is not None
+        links: list[Any]
+        matched_sources = matched_targets = None
+        if source_match or target_match:
+            projected_query = (
+                link_query.values_list(*link_fields) if projected else link_query
             )
-        else:
-            projected = await link_query.values_list(
-                source_fk_column, target_fk_column
-            ).all(client=client)
-            pairs = adapter.validate_python(projected)
-            target_keys = (target_id for _, target_id in pairs)
-
-        target_ids = list(dict.fromkeys(key for key in target_keys if key is not None))
-
-        # Query target model
-        target_pk = _primary_key_meta(target_model)
-        targets_by_pk: dict[Any, Model] = {}
-        if target_ids:
-            filter_kwargs = {f"{target_pk.name}__in": target_ids}
-            targets: list[Model] = await target_model.objects.filter(
-                **filter_kwargs
-            ).all(client=client)
-            for target in targets:
-                pk_val = getattr(target, target_pk.name)
-                targets_by_pk[pk_val] = target
-
-        # Group targets by source ID using FK column names
-        grouped: dict[Any, list[Model]] = {}
-        for source_id, target_id in pairs:
-            if source_id is not None and target_id in targets_by_pk:
-                grouped.setdefault(source_id, []).append(targets_by_pk[target_id])
-
-        # Assign to parents
-        descriptor = getattr(source_model, relation_name, None)
-        for parent in parents:
-            parent_id = getattr(parent, parent_pk.name, None)
-            values = grouped.get(parent_id, [])
-            if descriptor is not None and hasattr(descriptor, "__set__"):
-                descriptor.__set__(parent, list(values))
+            payload = projected_query._build_ir(
+                for_models=not projected, result_kinds=True
+            )
+            source_label = target_label = None
+            if source_match:
+                ref, source_label = _add_prefetch_key_join(
+                    payload, source_fk_column, source_model, parent_pk
+                )
+                _filter_prefetch_key(payload, ref, source_model, parent_pk, unique_ids)
+            if target_match:
+                _, target_label = _add_prefetch_key_join(
+                    payload, target_fk_column, target_model, target_pk
+                )
+            result = await fetch_result(client, payload)
+            matched_sources = _matched_values(
+                result, source_label, source_model, parent_pk
+            )
+            matched_targets = _matched_values(
+                result, target_label, target_model, target_pk
+            )
+            if adapter is None:
+                links = _hydrate_prefetch_rows(
+                    through_model, result, source_label, target_label
+                )
             else:
-                parent.__dict__[relation_name] = list(values)
+                columns = _remap_columns(result.columns, through_model)
+                positions = {name: i for i, name in enumerate(columns)}
+                links = adapter.validate_python(
+                    result.tuples([positions.get(field) for field in link_fields])
+                )
+        elif adapter is not None:
+            rows = await link_query.values_list(*link_fields).all(client=client)
+            links = adapter.validate_python(rows)
+        else:
+            links = await link_query.all(client=client)
+
+        target_ids = _prefetch_distinct(
+            links, target_fk_column, 1 if projected else None, matched_targets
+        )
+        targets = (
+            await target_model.objects.filter(
+                **{f"{target_pk.name}__in": target_ids}
+            ).all(client=client)
+            if target_ids
+            else []
+        )
+        attached = _prefetch_many(
+            parents,
+            parent_pk.name,
+            links,
+            ((source_fk_column, matched_sources), (target_fk_column, matched_targets)),
+            targets,
+            target_pk.name,
+            projected,
+        )
+        _attach_prefetch(parents, attached, source_model, relation_name)

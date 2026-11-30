@@ -110,6 +110,12 @@ def makemigrations(
                 typer.echo(
                     f"      - extension {op['name']} (requirement only; not dropped)"
                 )
+            elif op_type == "alter_primary_key":
+                typer.echo(
+                    f"      - {op_type} {op['table']} {op.get('old') or []} -> {op['new']}"
+                )
+            elif op_type == "drop_primary_key":
+                typer.echo(f"      - {op_type} {op['table']} {op['old']}")
             elif op_type == "create_table":
                 typer.echo(f"      - Create table: {op['table']['name']}")
             elif op_type == "drop_table":
@@ -449,7 +455,11 @@ def sqlmigrate(
         from oxyde.migrations.utils import normalize_op_fields
 
         resolved = []
-        if any(op["type"] == "alter_column" for op in operations):
+        if any(
+            op["type"]
+            in ("alter_column", "drop_column", "alter_primary_key", "drop_primary_key")
+            for op in operations
+        ):
             state = replay_migrations_up_to(
                 config.migrations_dir, migration_path, include_target=False
             )
@@ -457,9 +467,19 @@ def sqlmigrate(
                 if op["type"] == "alter_column":
                     resolved.append(
                         resolve_alter_column(
-                            state, op["table"], op["column"], op.get("changes", {})
+                            state,
+                            op["table"],
+                            op["column"],
+                            op.get("changes", {}),
+                            op.get("key_columns"),
                         )
                     )
+                elif op["type"] in (
+                    "drop_column",
+                    "alter_primary_key",
+                    "drop_primary_key",
+                ):
+                    resolved.append(state.resolve_operation(op))
                 else:
                     resolved.append(normalize_op_fields(op))
                 state.apply_operation(op)

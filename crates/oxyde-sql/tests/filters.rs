@@ -361,6 +361,7 @@ fn author_join() -> JoinSpec {
         table: "authors".into(),
         source_column: "author_id".into(),
         target_column: "id".into(),
+        target_default_collation: false,
         pk_column: None,
         result_prefix: "author".into(),
         columns: vec![JoinColumn {
@@ -573,6 +574,7 @@ fn nested_related_field_resolves_to_its_own_join() {
         table: "companies".into(),
         source_column: "company_id".into(),
         target_column: "id".into(),
+        target_default_collation: false,
         pk_column: None,
         result_prefix: "author__company".into(),
         columns: vec![JoinColumn {
@@ -715,6 +717,7 @@ fn output_labels_name_grouped_columns() {
         table: "suppliers".into(),
         source_column: "supplier_id".into(),
         target_column: "id".into(),
+        target_default_collation: false,
         pk_column: None,
         result_prefix: "supplier".into(),
         columns: vec![JoinColumn {

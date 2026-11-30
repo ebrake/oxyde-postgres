@@ -2,12 +2,161 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
+
 import pytest
-from pydantic import model_validator
+from pydantic import ConfigDict, model_validator
 
 from oxyde import Field, Model
-from oxyde.models.registry import registered_tables
+from oxyde.migrations.extract import extract_current_schema
+from oxyde.models import base, registry
+from oxyde.models.registry import assert_no_pending_models, registered_tables
 from oxyde.tests.helpers import StubExecuteClient
+
+
+@pytest.mark.parametrize("user_first", [False, True])
+@pytest.mark.parametrize("self_reference", [False, True])
+def test_fk_to_synthetic_uuid_primary_key(monkeypatch, user_first, self_reference):
+    if TYPE_CHECKING:
+        SyntheticKeyUser = SyntheticKeyProfile = Model
+
+    class OrderedPending(set):
+        def __iter__(self):
+            return iter(sorted(super().__iter__(), key=lambda model: model.__name__))
+
+    def register_model(model, *, overwrite=False):
+        registry.register_table(model, overwrite=overwrite)
+        # Metaclass finalization runs before the class name is bound.
+        if model.__name__ in ("User", "Profile"):
+            monkeypatch.setitem(globals(), f"SyntheticKey{model.__name__}", model)
+
+    monkeypatch.setattr(registry, "_PENDING_MODELS", OrderedPending())
+    monkeypatch.setattr(base, "register_table", register_model)
+
+    def define_user():
+        class User(Model):
+            id: UUID = Field(db_pk=True)
+
+            class Meta:
+                is_table = True
+
+        return User
+
+    if user_first:
+        User = define_user()
+
+    class Profile(Model):
+        if self_reference:
+            parent: SyntheticKeyProfile | None = None
+        user: SyntheticKeyUser
+
+        class Meta:
+            is_table = True
+            primary_key = ("user_id",)
+
+    class Other(Model):
+        id: int = Field(db_pk=True)
+        profile: Profile
+
+        class Meta:
+            is_table = True
+
+    if not user_first:
+        # Other is tried before Profile, whose own FK is still unresolved.
+        assert "profile_user_id" not in Other.model_fields
+        User = define_user()
+
+    assert_no_pending_models()
+    assert Other.model_fields["profile_user_id"].annotation is UUID
+    user_id = uuid4()
+    profile = Profile(user=User(id=user_id))
+    assert Other(id=1, profile=profile).model_dump()["profile_user_id"] == user_id
+    snapshot = extract_current_schema()
+    columns = {
+        field["name"]: field["column_type"]
+        for field in snapshot["tables"]["other"]["fields"]
+    }
+    assert columns["profile_user_id"] == {"kind": "uuid"}
+
+    if self_reference:
+        assert Profile.model_fields["parent_user_id"].annotation == UUID | None
+        child = Profile(user=User(id=uuid4()), parent=profile)
+        assert child.model_dump()["parent_user_id"] == user_id
+
+
+@pytest.fixture
+def bind_model_names(monkeypatch):
+    def register_model(model, *, overwrite=False):
+        registry.register_table(model, overwrite=overwrite)
+        # Publish local class names before metaclass finalization resolves hints.
+        monkeypatch.setitem(globals(), model.__name__, model)
+
+    monkeypatch.setattr(base, "register_table", register_model)
+
+
+def test_mutual_foreign_keys_to_synthetic_uuid_keys(bind_model_names):
+    class A(Model):
+        user: User
+        b: B
+
+        class Meta:
+            is_table = True
+            primary_key = ("user_id",)
+
+    class B(Model):
+        user: User
+        a: A
+
+        class Meta:
+            is_table = True
+            primary_key = ("user_id",)
+
+    class User(Model):
+        id: UUID = Field(db_pk=True)
+
+        class Meta:
+            is_table = True
+
+    assert_no_pending_models()
+    assert A.model_fields["b_user_id"].annotation is UUID
+    assert B.model_fields["a_user_id"].annotation is UUID
+    assert User.model_fields["id"].annotation is UUID
+    snapshot = extract_current_schema()
+    for table, relation_column in (("a", "b_user_id"), ("b", "a_user_id")):
+        columns = {
+            field["name"]: field["column_type"]
+            for field in snapshot["tables"][table]["fields"]
+        }
+        assert columns["user_id"] == columns[relation_column] == {"kind": "uuid"}
+
+
+def test_self_fk_targets_a_later_synthetic_uuid_field(bind_model_names):
+    class User(Model):
+        id: UUID = Field(db_pk=True)
+
+        class Meta:
+            is_table = True
+
+    class Profile(Model):
+        model_config = ConfigDict(validate_assignment=True)
+
+        alternate: Profile | None = Field(default=None, db_fk="parent_id")
+        parent: Profile | None = Field(
+            default=None, db_column="parent_id", db_unique=True
+        )
+        user: User
+
+        class Meta:
+            is_table = True
+            primary_key = ("user_id",)
+
+    assert_no_pending_models()
+    assert Profile.model_fields["alternate_parent_id"].annotation == UUID | None
+    profile = Profile(user=User(id=uuid4()))
+    alternate_id = uuid4()
+    setattr(profile, "alternate_parent_id", alternate_id)
+    assert profile.model_dump()["alternate_parent_id"] == alternate_id
 
 
 class TestForeignKeyDetection:
@@ -458,6 +607,24 @@ class TestJoinRelations:
 
 class TestPrefetchRelations:
     """Test prefetch operations with relations."""
+
+    def test_prefetch_lookup_preserves_nested_values_and_first_bound_object(self):
+        from decimal import Decimal
+        from types import SimpleNamespace
+
+        from oxyde.core.wrapper import _prefetch_distinct
+        from oxyde.exceptions import FieldLookupError
+
+        first = [{"a": [float("nan"), None], "b": True}]
+        equal = [{"b": True, "a": [Decimal("NaN"), None]}]
+        different = [{"a": [float("nan"), None], "b": 1}]
+        keys = _prefetch_distinct(
+            [SimpleNamespace(code=value) for value in (first, None, equal, different)],
+            "code",
+        )
+        assert len(keys) == 2 and keys[0] is first and keys[1] is different
+        with pytest.raises(FieldLookupError, match="code"):
+            _prefetch_distinct([SimpleNamespace(code=[[set()]])], "code")
 
     def test_prefetch_generates_prefetch_spec(self):
         """Test that prefetch() stores prefetch paths in QuerySet."""

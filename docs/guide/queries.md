@@ -318,6 +318,15 @@ user, created = await User.objects.get_or_create_atomic(
 )
 ```
 
+On a composite-key model the conflict columns must match a key declared on the
+model. The whole primary key, a unique field or an unconditional unique index
+over columns is eligible. Column order may differ. A default-key instance
+`save()` that upserts on the scalar identity requires an independently unique
+identity. Use `objects.create()` for an intentional insert. Future manager
+upsert and bulk conflict APIs must apply the same target check.
+When combining a model projection with reverse or many-to-many prefetch,
+select the source field referenced by the foreign key.
+
 The existing row is returned as stored. Defaults and sequences can still be
 evaluated during the insert attempt. `pre_save` runs for each attempt and
 `post_save` runs only when a new row is inserted. A trigger that suppresses the

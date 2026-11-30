@@ -1373,3 +1373,27 @@ class TestManagerUpsert:
         """Test upsert() raises ManagerError (not implemented)."""
         with pytest.raises(ManagerError):
             await OxydeTestModel.objects.upsert()
+
+
+@pytest.mark.asyncio
+async def test_bulk_uses_scalar_identity_for_composite_models():
+    class GroupMember(Model):
+        id: int = Field(default=7, db_pk=True)
+        part: int
+        label: str
+
+        class Meta:
+            is_table = True
+            primary_key = ("id", "part")
+
+    batch = [GroupMember(part=i, label="sample") for i in (1, 2)]
+    stub = StubExecuteClient([{"affected": 1, "inserted_ids": [7]}])
+    await GroupMember.objects.bulk_create(batch, client=stub)
+    assert all("id" not in obj.model_fields_set for obj in batch)
+
+    stub = StubExecuteClient([{"affected": 2}])
+    await GroupMember.objects.bulk_update(batch, ["label"], client=stub)
+    assert [item["filters"] for item in stub.calls[0]["bulk_update"]["rows"]] == [
+        {"id": 7},
+        {"id": 7},
+    ]

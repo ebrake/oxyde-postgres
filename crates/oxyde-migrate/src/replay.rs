@@ -1,12 +1,64 @@
 //! Apply migration operations to a snapshot without a database or SQL renderer.
 
-use crate::{FieldDef, MigrateError, MigrationOp, Result, Snapshot};
+use crate::{FieldDef, MigrateError, MigrationOp, Result, Snapshot, TableDef};
 use oxyde_codec::ColumnTypeSpec;
 use serde_json::Value;
+use std::collections::BTreeSet;
 
-/// Resolve collect-mode column changes using the field currently in the schema.
-/// Other operations (including already-resolved alterations) are returned unchanged.
+/// Resolve column alterations and primary-key effects against the pre-operation schema.
 pub fn resolve_operation(state: &Snapshot, op: &MigrationOp) -> Result<MigrationOp> {
+    let mut resolved = op.clone();
+    if let MigrationOp::DropColumn {
+        table,
+        field,
+        drop_key_effects,
+        ..
+    } = &mut resolved
+    {
+        if let Some(def) = state.tables.get(table) {
+            let key = def.effective_key();
+            if key.len() > 1 && key.contains(field) {
+                let mut effects = oxyde_codec::KeyEffects::between(&def.fields, &key, &[]);
+                effects.relax_nullability.retain(|name| name != field);
+                *drop_key_effects = Some(effects);
+            }
+        }
+        return Ok(resolved);
+    }
+    let key_change = match &mut resolved {
+        MigrationOp::AlterPrimaryKey {
+            table,
+            new,
+            old,
+            effects,
+            ..
+        } => {
+            oxyde_codec::validate_key_columns(new)?;
+            Some((table, new.as_slice(), old, effects))
+        }
+        MigrationOp::DropPrimaryKey {
+            table,
+            old,
+            effects,
+            ..
+        } => Some((table, &[][..], old, effects)),
+        _ => None,
+    };
+    if let Some((table, new, old, effects)) = key_change {
+        if let Some(def) = state.tables.get(table) {
+            if !new.is_empty() {
+                def.validate_key(new)?;
+            }
+            let previous = def.effective_key();
+            if old.is_none() && !previous.is_empty() {
+                *old = Some(previous.clone());
+            }
+            effects.get_or_insert_with(|| {
+                oxyde_codec::KeyEffects::between(&def.fields, &previous, new)
+            });
+        }
+        return Ok(resolved);
+    }
     let MigrationOp::AlterColumn {
         table,
         old_field,
@@ -16,10 +68,23 @@ pub fn resolve_operation(state: &Snapshot, op: &MigrationOp) -> Result<Migration
         ..
     } = op
     else {
-        return Ok(op.clone());
+        return Ok(resolved);
     };
+    if let MigrationOp::AlterColumn {
+        key_columns,
+        legacy_scalar_unique,
+        ..
+    } = &mut resolved
+    {
+        if key_columns.is_none() {
+            // Older migration files have no explicit physical-key context.
+            // Their scalar UNIQUE additions must retain the historical name.
+            *legacy_scalar_unique = true;
+            *key_columns = state.tables.get(table).map(TableDef::effective_key);
+        }
+    }
     if old_field.is_some() && new_field.is_some() {
-        return Ok(op.clone());
+        return Ok(resolved);
     }
     let column = column
         .as_deref()
@@ -43,6 +108,7 @@ pub fn resolve_operation(state: &Snapshot, op: &MigrationOp) -> Result<Migration
     let field = value.as_object_mut().expect("field is an object");
     if let Some(changes) = changes {
         for key in [
+            "primary_key",
             "column_type",
             "db_type",
             "nullable",
@@ -69,7 +135,6 @@ pub fn resolve_operation(state: &Snapshot, op: &MigrationOp) -> Result<Migration
     }
     let new: FieldDef = serde_json::from_value(value)
         .map_err(|error| MigrateError::SerializationError(error.to_string()))?;
-    let mut resolved = op.clone();
     if let MigrationOp::AlterColumn {
         old_field,
         new_field,
@@ -130,6 +195,9 @@ fn rename_column_references(state: &mut Snapshot, table: &str, old: &str, new: &
     };
 
     if let Some(def) = state.tables.get_mut(table) {
+        if let Some(key) = &mut def.primary_key {
+            rename_in(key);
+        }
         for index in &mut def.indexes {
             index.rename_column(old, new);
         }
@@ -169,6 +237,31 @@ fn drop_column_dependents(state: &mut Snapshot, table: &str, column: &str) {
 /// Apply one operation. Missing tables/columns are ignored, matching Python replay.
 /// Enum declarations and drops are schema-neutral; enum value edits visit nested arrays.
 pub fn apply_operation(state: &mut Snapshot, op: &MigrationOp) -> Result<()> {
+    apply(state, op, None)
+}
+
+/// Track columns whose final declaration cannot reproduce their owned sequence.
+/// This information is only needed when replacing a history with a baseline.
+#[derive(Default)]
+pub struct RetainedSequences(BTreeSet<(String, String)>);
+
+impl RetainedSequences {
+    pub fn apply_operation(&mut self, state: &mut Snapshot, op: &MigrationOp) -> Result<()> {
+        apply(state, op, Some(&mut self.0))
+    }
+
+    pub fn columns(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .map(|(table, column)| (table.as_str(), column.as_str()))
+    }
+}
+
+fn apply(
+    state: &mut Snapshot,
+    op: &MigrationOp,
+    retained: Option<&mut BTreeSet<(String, String)>>,
+) -> Result<()> {
     match op {
         MigrationOp::EnsureExtension { name } => {
             state.extensions.insert(name.clone());
@@ -185,16 +278,52 @@ pub fn apply_operation(state: &mut Snapshot, op: &MigrationOp) -> Result<()> {
         } => {
             rewrite_enum_fields(state, name, new_values, false);
         }
+        MigrationOp::AlterPrimaryKey { table, new, .. } => {
+            oxyde_codec::validate_key_columns(new)?;
+            if let Some(t) = state.tables.get_mut(table) {
+                t.validate_key(new)?;
+                t.set_database_key(new.clone());
+            }
+        }
+        MigrationOp::DropPrimaryKey { table, .. } => {
+            if let Some(t) = state.tables.get_mut(table) {
+                t.set_database_key(Vec::new());
+            }
+        }
         MigrationOp::CreateTable { table } => {
+            if let Some(key) = table.primary_key.as_ref().filter(|k| !k.is_empty()) {
+                table.validate_key(key)?;
+            }
             state.add_table(table.clone());
+            if let Some(retained) = retained {
+                retained.retain(|(name, _)| name != &table.name);
+            }
         }
         MigrationOp::DropTable { name, .. } => {
             state.tables.remove(name);
+            if let Some(retained) = retained {
+                retained.retain(|(table, _)| table != name);
+            }
         }
         MigrationOp::RenameTable { old_name, new_name } => {
             if let Some(mut table) = state.tables.remove(old_name) {
                 table.name.clone_from(new_name);
                 state.tables.insert(new_name.clone(), table);
+                if let Some(retained) = retained {
+                    *retained = std::mem::take(retained)
+                        .into_iter()
+                        .map(|(table, column)| {
+                            (
+                                if table == *old_name {
+                                    new_name.clone()
+                                } else {
+                                    table
+                                },
+                                column,
+                            )
+                        })
+                        .collect();
+                }
                 // PostgreSQL repoints foreign keys at the renamed table.
                 for table in state.tables.values_mut() {
                     for fk in &mut table.foreign_keys {
@@ -205,19 +334,34 @@ pub fn apply_operation(state: &mut Snapshot, op: &MigrationOp) -> Result<()> {
                 }
             }
         }
-        MigrationOp::AddColumn { table, field } => {
+        MigrationOp::AddColumn {
+            table,
+            field,
+            defer_primary_key,
+        } => {
             if let Some(table) = state.tables.get_mut(table) {
+                let old = defer_primary_key.then(|| table.effective_key());
                 table.fields.push(field.clone());
+                if let Some(key) = old {
+                    table.set_database_key(key);
+                }
             }
         }
         MigrationOp::DropColumn { table, field, .. } => {
             let dropped = state.tables.get_mut(table).is_some_and(|def| {
                 let before = def.fields.len();
+                let removed_key = def.effective_key().contains(field);
                 def.fields.retain(|f| f.name != *field);
+                if removed_key {
+                    def.set_database_key(Vec::new());
+                }
                 def.fields.len() != before
             });
             if dropped {
                 drop_column_dependents(state, table, field);
+                if let Some(retained) = retained {
+                    retained.remove(&(table.clone(), field.clone()));
+                }
             }
         }
         MigrationOp::RenameColumn {
@@ -234,6 +378,11 @@ pub fn apply_operation(state: &mut Snapshot, op: &MigrationOp) -> Result<()> {
                 .is_some();
             if renamed {
                 rename_column_references(state, table, old_name, new_name);
+                if let Some(retained) = retained {
+                    if retained.remove(&(table.clone(), old_name.clone())) {
+                        retained.insert((table.clone(), new_name.clone()));
+                    }
+                }
             }
         }
         MigrationOp::AlterColumn {
@@ -273,12 +422,26 @@ pub fn apply_operation(state: &mut Snapshot, op: &MigrationOp) -> Result<()> {
                 };
                 field.as_ref()
             };
-            if let Some(field) = state
-                .tables
-                .get_mut(table)
-                .and_then(|t| t.fields.iter_mut().find(|f| f.name == name))
-            {
-                *field = new.clone();
+            if let Some(t) = state.tables.get_mut(table) {
+                let key = t.effective_key();
+                if let Some(f) = t.fields.iter_mut().find(|f| f.name == name) {
+                    if let Some(retained) = retained {
+                        if f.creates_sequence() && !new.creates_sequence() {
+                            retained.insert((table.clone(), f.name.clone()));
+                        } else if new.creates_sequence()
+                            && new.default.is_none()
+                            && (!new.nullable || key.contains(&new.name))
+                        {
+                            // Returning to serial restores its implicit default and width.
+                            retained.remove(&(table.clone(), f.name.clone()));
+                        }
+                    }
+                    let changed = f.primary_key != new.primary_key;
+                    *f = new.clone();
+                    if changed {
+                        t.set_database_key(key);
+                    }
+                }
             }
         }
         MigrationOp::CreateIndex { table, index } => {

@@ -472,6 +472,7 @@ mod tests {
             table: "authors".into(),
             source_column: "author_id".into(),
             target_column: "id".into(),
+            target_default_collation: false,
             pk_column: None,
             result_prefix: "author".into(),
             columns: vec![
@@ -498,6 +499,59 @@ mod tests {
         assert!(sql.contains("\"author\".\"id\""), "{}", sql);
         assert!(sql.contains("author__id"), "{}", sql);
         assert!(sql.contains("author__name"), "{}", sql);
+    }
+
+    #[test]
+    fn test_target_default_collation_requires_non_projected_joins() {
+        let mut ir = QueryIR {
+            table: "books".into(),
+            cols: Some(vec!["id".into()]),
+            joins: Some(vec![JoinSpec {
+                path: "author".into(),
+                alias: "author".into(),
+                parent: None,
+                table: "authors".into(),
+                source_column: "author_code".into(),
+                target_column: "code".into(),
+                target_default_collation: true,
+                result_prefix: "author".into(),
+                columns: vec![JoinColumn {
+                    field: "name".into(),
+                    column: "name".into(),
+                }],
+                pk_column: None,
+            }]),
+            ..Default::default()
+        };
+
+        let assert_projection_error = |query: &QueryIR| {
+            let err = build_sql(query, Dialect::Postgres).unwrap_err();
+            assert!(matches!(err, QueryError::InvalidQuery(msg)
+                if msg == "target_default_collation requires non-projected joins (project_joins=false)"));
+        };
+        for project_joins in [None, Some(true)] {
+            ir.project_joins = project_joins;
+            assert_projection_error(&ir);
+        }
+
+        ir.project_joins = Some(false);
+        let (sql, _) = build_sql(&ir, Dialect::Postgres).unwrap();
+        assert!(sql.contains("LEFT JOIN (SELECT"), "{sql}");
+        assert!(sql.contains("COLLATE pg_catalog.\"default\""), "{sql}");
+        assert!(!sql.contains("author__name"), "{sql}");
+
+        let mut other = QueryIR {
+            table: "books".into(),
+            cols: Some(vec!["id".into()]),
+            ..Default::default()
+        };
+        ir.project_joins = None;
+        ir.exists = Some(true);
+        ir.union_query = Some(Box::new(other.clone()));
+        assert_projection_error(&ir);
+
+        other.union_query = Some(Box::new(ir));
+        assert_projection_error(&other);
     }
 
     fn annotation(alias: &str, json: serde_json::Value) -> oxyde_codec::Annotation {
@@ -530,6 +584,7 @@ mod tests {
             table: "authors".into(),
             source_column: "author_id".into(),
             target_column: "id".into(),
+            target_default_collation: false,
             pk_column: None,
             result_prefix: "author".into(),
             columns: vec![JoinColumn {

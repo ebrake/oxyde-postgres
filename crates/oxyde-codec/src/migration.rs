@@ -5,6 +5,11 @@
 //! reason: single home for every serialized contract. SQL rendering for
 //! `MigrationOp` lives in oxyde-sql; diff computation in oxyde-migrate.
 
+mod keys;
+pub use keys::{
+    primary_key_name, validate_key_columns, validate_model_key, KeyEffects, UniqueKeys,
+};
+
 use crate::{extension_for_opclass, extension_for_type, ColumnTypeSpec, ExtensionName, ScalarExpr};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -128,23 +133,28 @@ impl FieldDef {
     /// test in oxyde-sql keeps the two in step.
     #[must_use]
     pub fn creates_sequence(&self) -> bool {
+        self.serial_storage_type().is_some()
+    }
+
+    /// The PostgreSQL storage type of a serial declaration.
+    #[must_use]
+    pub fn serial_storage_type(&self) -> Option<&'static str> {
         // An enum (or array of enums) renders as its declared type whatever
         // `db_type` says.
         if spec_has_enum(&self.column_type) {
-            return false;
+            return None;
         }
         match self.db_type.as_deref().map(str::trim) {
-            Some(db_type) => [
-                "serial",
-                "serial2",
-                "serial4",
-                "serial8",
-                "smallserial",
-                "bigserial",
-            ]
-            .iter()
-            .any(|serial| db_type.eq_ignore_ascii_case(serial)),
-            None => self.primary_key && matches!(self.column_type, ColumnTypeSpec::BigInteger),
+            Some(db_type) => match db_type.to_ascii_lowercase().as_str() {
+                "smallserial" | "serial2" => Some("SMALLINT"),
+                "serial" | "serial4" => Some("INTEGER"),
+                "bigserial" | "serial8" => Some("BIGINT"),
+                _ => None,
+            },
+            None if self.primary_key && matches!(self.column_type, ColumnTypeSpec::BigInteger) => {
+                Some("BIGINT")
+            }
+            None => None,
         }
     }
 }
@@ -653,6 +663,29 @@ impl IndexDef {
     }
 }
 
+/// The SQL action represented by a foreign key action string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyAction {
+    Cascade,
+    SetNull,
+    SetDefault,
+    Restrict,
+    NoAction,
+}
+
+impl ForeignKeyAction {
+    #[must_use]
+    pub fn parse(action: Option<&str>) -> Self {
+        match action.unwrap_or_default().trim().to_uppercase().as_str() {
+            "CASCADE" => Self::Cascade,
+            "SET NULL" => Self::SetNull,
+            "SET DEFAULT" => Self::SetDefault,
+            "RESTRICT" => Self::Restrict,
+            _ => Self::NoAction,
+        }
+    }
+}
+
 /// Foreign key definition
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ForeignKeyDef {
@@ -660,8 +693,22 @@ pub struct ForeignKeyDef {
     pub columns: Vec<String>,
     pub ref_table: String,
     pub ref_columns: Vec<String>,
-    pub on_delete: Option<String>, // CASCADE, SET NULL, RESTRICT, NO ACTION
+    pub on_delete: Option<String>,
     pub on_update: Option<String>,
+}
+
+impl ForeignKeyDef {
+    #[must_use]
+    pub fn semantically_eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.columns == other.columns
+            && self.ref_table == other.ref_table
+            && self.ref_columns == other.ref_columns
+            && ForeignKeyAction::parse(self.on_delete.as_deref())
+                == ForeignKeyAction::parse(other.on_delete.as_deref())
+            && ForeignKeyAction::parse(self.on_update.as_deref())
+                == ForeignKeyAction::parse(other.on_update.as_deref())
+    }
 }
 
 /// Check constraint definition
@@ -674,6 +721,8 @@ pub struct CheckDef {
 /// Table definition in schema
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TableDef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_key: Option<Vec<String>>,
     pub name: String,
     pub fields: Vec<FieldDef>,
     pub indexes: Vec<IndexDef>,
@@ -872,13 +921,33 @@ impl Snapshot {
         }
         for table in &tables {
             let table_name = table.name.as_str();
-            if table.fields.iter().any(|field| field.primary_key) {
+            let key = table.effective_key();
+            if table.primary_key.is_some() {
+                validate_model_key(
+                    table_name,
+                    &key,
+                    table
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.as_str(), f.primary_key)),
+                )?;
+            }
+            for fk in &table.foreign_keys {
+                if let Some(target) = self.tables.get(&fk.ref_table) {
+                    if target.primary_key.as_ref().is_some_and(|pk| pk.len() > 1)
+                        && !target.unique_keys().accepts(&fk.ref_columns)
+                    {
+                        return Err(MigrateError::SnapshotError(format!("foreign key {} on {table_name} references {:?} on {}, which needs a declared unique key", fk.name, fk.ref_columns, fk.ref_table)));
+                    }
+                }
+            }
+            if !key.is_empty() {
                 seen.entry(make_object_name(table_name, None, "pkey"))
                     .or_insert(RelationOwner::PrimaryKey(table_name));
             }
             for field in &table.fields {
                 let column = field.name.as_str();
-                if field.unique && !field.primary_key {
+                if field.independent_unique(&key) {
                     seen.entry(unique_constraint_name(table_name, column))
                         .or_insert(RelationOwner::UniqueConstraint {
                             table: table_name,
@@ -1011,11 +1080,36 @@ pub enum MigrationOp {
         old_name: String,
         new_name: String,
     },
+    AlterPrimaryKey {
+        table: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old: Option<Vec<String>>,
+        new: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effects: Option<KeyEffects>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reverse_effects: Option<KeyEffects>,
+    },
+    DropPrimaryKey {
+        table: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effects: Option<KeyEffects>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reverse_effects: Option<KeyEffects>,
+    },
     AddColumn {
+        #[serde(default, skip_serializing_if = "is_false")]
+        defer_primary_key: bool,
         table: String,
         field: FieldDef,
     },
     DropColumn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop_key_effects: Option<KeyEffects>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        defer_primary_key: bool,
         table: String,
         field: String,
         /// Full field definition for reverse migration (optional for forward migration)
@@ -1030,6 +1124,10 @@ pub enum MigrationOp {
         field_def: Option<FieldDef>,
     },
     AlterColumn {
+        #[serde(default, skip_serializing_if = "is_false")]
+        legacy_scalar_unique: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_columns: Option<Vec<String>>,
         table: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         old_field: Option<Box<FieldDef>>,
@@ -1081,4 +1179,48 @@ pub enum MigrationOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         check_def: Option<CheckDef>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_key_actions_match_rendered_sql() {
+        for (action, expected) in [
+            (Some(" cascade "), ForeignKeyAction::Cascade),
+            (Some(" SET Null "), ForeignKeyAction::SetNull),
+            (Some("set default"), ForeignKeyAction::SetDefault),
+            (Some("RESTRICT"), ForeignKeyAction::Restrict),
+            (Some("no action"), ForeignKeyAction::NoAction),
+            (Some("None"), ForeignKeyAction::NoAction),
+            (Some("unknown"), ForeignKeyAction::NoAction),
+            (None, ForeignKeyAction::NoAction),
+        ] {
+            assert_eq!(ForeignKeyAction::parse(action), expected);
+        }
+    }
+
+    #[test]
+    fn foreign_keys_compare_by_canonical_action() {
+        let fk = ForeignKeyDef {
+            name: "fk_posts_author".into(),
+            columns: vec!["author_id".into()],
+            ref_table: "users".into(),
+            ref_columns: vec!["id".into()],
+            on_delete: Some("CASCADE".into()),
+            on_update: Some("NO ACTION".into()),
+        };
+        for on_update in [None, Some("None"), Some("unknown")] {
+            assert!(fk.semantically_eq(&ForeignKeyDef {
+                on_delete: Some(" cascade ".into()),
+                on_update: on_update.map(str::to_owned),
+                ..fk.clone()
+            }));
+        }
+        assert!(!fk.semantically_eq(&ForeignKeyDef {
+            on_delete: Some("SET NULL".into()),
+            ..fk.clone()
+        }));
+    }
 }

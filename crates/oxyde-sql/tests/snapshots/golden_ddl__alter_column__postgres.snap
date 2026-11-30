@@ -10,6 +10,29 @@ ALTER TABLE "users" ALTER COLUMN "status" SET DEFAULT 'active';
 
 ALTER TABLE "users" ALTER COLUMN "rank" DROP DEFAULT;
 
-ALTER TABLE "users" ADD CONSTRAINT "users_email_key" UNIQUE ("email");
+ALTER TABLE "users" ADD UNIQUE ("email");
 
-ALTER TABLE "users" DROP CONSTRAINT "users_phone_key"
+DO $$
+DECLARE
+  unique_names name[];
+  unique_name name;
+BEGIN
+  LOCK TABLE "users" IN ACCESS EXCLUSIVE MODE;
+  SELECT array_agg(c.conname) INTO unique_names
+  FROM pg_catalog.pg_constraint c
+  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid
+  JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid
+  WHERE c.conrelid = E'"users"'::regclass AND c.contype = 'u'
+    AND a.attname = E'phone'::name AND a.attnum > 0 AND NOT a.attisdropped
+    AND c.conkey = ARRAY[a.attnum] AND i.indnatts = 1 AND NOT c.condeferrable AND i.indnullsnotdistinct = false;
+  IF E'users_phone_key'::name = ANY(unique_names) THEN
+    unique_name := E'users_phone_key'::name;
+  ELSIF cardinality(unique_names) = 1 THEN
+    unique_name := unique_names[1];
+  ELSE
+    RAISE EXCEPTION 'Expected one tracked UNIQUE constraint for %.% (found %)',
+      E'"users"'::regclass, E'phone', coalesce(cardinality(unique_names), 0);
+  END IF;
+  EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I RESTRICT', E'"users"'::regclass, unique_name);
+END;
+$$

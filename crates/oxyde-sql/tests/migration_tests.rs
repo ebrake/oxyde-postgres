@@ -28,6 +28,7 @@ fn sample_field(name: &str) -> FieldDef {
 
 fn sample_table() -> TableDef {
     TableDef {
+        primary_key: None,
         name: "users".into(),
         fields: vec![
             FieldDef {
@@ -62,6 +63,7 @@ fn sample_table() -> TableDef {
 
 fn table_with_fields(name: &str, fields: &[&str]) -> TableDef {
     TableDef {
+        primary_key: None,
         name: name.into(),
         fields: fields.iter().map(|field| sample_field(field)).collect(),
         indexes: vec![],
@@ -96,6 +98,7 @@ fn enum_spec(values: &[&str]) -> ColumnTypeSpec {
 
 fn enum_table(values: &[&str]) -> TableDef {
     TableDef {
+        primary_key: None,
         name: "posts".into(),
         fields: vec![
             FieldDef {
@@ -474,6 +477,7 @@ fn test_compute_diff_emits_manual_enum_alter_for_value_removal() {
 fn test_postgres_create_table_with_fk_as_alter() {
     // PostgreSQL should have FK constraints as separate ALTER TABLE
     let table = TableDef {
+        primary_key: None,
         name: "posts".into(),
         fields: vec![FieldDef {
             name: "id".into(),
@@ -495,7 +499,7 @@ fn test_postgres_create_table_with_fk_as_alter() {
             columns: vec!["author_id".into()],
             ref_table: "users".into(),
             ref_columns: vec!["id".into()],
-            on_delete: Some("CASCADE".into()),
+            on_delete: Some(" cascade ".into()),
             on_update: None,
         }],
         checks: vec![],
@@ -514,11 +518,37 @@ fn test_postgres_create_table_with_fk_as_alter() {
     );
     assert!(sql[1].contains("ADD CONSTRAINT"));
     assert!(sql[1].contains("FOREIGN KEY"));
+    assert!(sql[1].contains("ON DELETE CASCADE"), "{}", sql[1]);
+}
+
+#[test]
+fn test_compute_diff_renders_changed_foreign_key_action() {
+    let mut old = Snapshot::new();
+    old.add_table(sample_table());
+    let mut posts = table_with_fields("posts", &["author_id"]);
+    let mut fk = sample_foreign_key("fk_posts_author", &["author_id"], "users", &["id"]);
+    fk.on_delete = Some("SET NULL".into());
+    posts.foreign_keys.push(fk);
+    old.add_table(posts);
+
+    let mut new = old.clone();
+    new.tables.get_mut("posts").unwrap().foreign_keys[0].on_delete = Some(" cascade ".into());
+    let operations = compute_diff(&old, &new).unwrap();
+    assert!(matches!(
+        operations.as_slice(),
+        [
+            MigrationOp::DropForeignKey { .. },
+            MigrationOp::AddForeignKey { .. }
+        ]
+    ));
+    let sql = operations[1].to_sql(Dialect::Postgres).unwrap();
+    assert!(sql[0].contains("ON DELETE CASCADE"), "{sql:?}");
 }
 
 #[test]
 fn test_migration_add_column_sql() {
     let sql = MigrationOp::AddColumn {
+        defer_primary_key: false,
         table: "users".into(),
         field: sample_field("name"),
     }
@@ -548,6 +578,7 @@ fn test_compute_diff_detects_alter_column() {
     // Create old snapshot with a table
     let mut old = Snapshot::new();
     let old_table = TableDef {
+        primary_key: None,
         name: "users".into(),
         fields: vec![
             FieldDef {
@@ -589,6 +620,7 @@ fn test_compute_diff_detects_alter_column() {
     // Create new snapshot with modified email field
     let mut new_snapshot = Snapshot::new();
     let new_table = TableDef {
+        primary_key: None,
         name: "users".into(),
         fields: vec![
             FieldDef {
@@ -682,6 +714,8 @@ fn test_postgres_alter_column_unique_constraint() {
     };
 
     let sql = MigrationOp::AlterColumn {
+        legacy_scalar_unique: false,
+        key_columns: None,
         column: None,
         changes: None,
         table: "users".into(),
@@ -695,20 +729,12 @@ fn test_postgres_alter_column_unique_constraint() {
     .to_sql(Dialect::Postgres)
     .unwrap();
 
-    assert_eq!(sql.len(), 1, "Should have one statement");
-    assert!(
-        sql[0].contains("ADD CONSTRAINT"),
-        "Should add constraint: {}",
-        sql[0]
-    );
-    assert!(
-        sql[0].contains("UNIQUE"),
-        "Should be UNIQUE constraint: {}",
-        sql[0]
-    );
+    assert_eq!(sql, [r#"ALTER TABLE "users" ADD UNIQUE ("email")"#]);
 
     // Test removing unique constraint
     let sql = MigrationOp::AlterColumn {
+        legacy_scalar_unique: false,
+        key_columns: None,
         column: None,
         changes: None,
         table: "users".into(),
@@ -731,11 +757,8 @@ fn test_postgres_alter_column_unique_constraint() {
 }
 
 #[test]
-fn alter_unique_uses_the_name_postgres_gives_an_inline_unique() {
-    // An inline `UNIQUE` is named by PostgreSQL's `makeObjectName`: it shortens
-    // the longer of table and column name and keeps the `_key` suffix. The
-    // ALTER path must use the same name, or its DROP CONSTRAINT misses the
-    // constraint CREATE TABLE made. (A plain cut at 63 bytes loses the suffix.)
+fn alter_unique_uses_postgres_naming_and_prefers_the_inline_name_on_drop() {
+    // PostgreSQL shortens the longer identifier before appending the _key suffix.
     let table = "a".repeat(60);
     let expected = format!("\"{}_code_key\"", "a".repeat(54));
     let plain = sample_field("code");
@@ -745,6 +768,8 @@ fn alter_unique_uses_the_name_postgres_gives_an_inline_unique() {
     };
     let alter = |old: &FieldDef, new: &FieldDef| {
         MigrationOp::AlterColumn {
+            legacy_scalar_unique: false,
+            key_columns: None,
             column: None,
             changes: None,
             table: table.clone(),
@@ -761,19 +786,19 @@ fn alter_unique_uses_the_name_postgres_gives_an_inline_unique() {
 
     let added = alter(&plain, &unique);
     assert_eq!(added.len(), 1, "{added:?}");
-    assert!(
-        added[0].contains(&format!("ADD CONSTRAINT {expected} UNIQUE")),
-        "{added:?}"
-    );
+    assert!(added[0].ends_with(r#"ADD UNIQUE ("code")"#), "{added:?}");
     let dropped = alter(&unique, &plain);
     assert_eq!(dropped.len(), 1, "{dropped:?}");
     assert!(
-        dropped[0].ends_with(&format!("DROP CONSTRAINT {expected}")),
+        dropped[0].contains("DROP CONSTRAINT %I RESTRICT")
+            && dropped[0].contains(expected.trim_matches('"')),
         "{dropped:?}"
     );
 
     // Short names are untouched: existing migrations keep their constraint names.
     let short = MigrationOp::AlterColumn {
+        legacy_scalar_unique: false,
+        key_columns: None,
         column: None,
         changes: None,
         table: "users".into(),
@@ -787,7 +812,7 @@ fn alter_unique_uses_the_name_postgres_gives_an_inline_unique() {
     .to_sql(Dialect::Postgres)
     .unwrap();
     assert!(
-        short[0].ends_with("DROP CONSTRAINT \"users_code_key\""),
+        short[0].contains("DROP CONSTRAINT %I RESTRICT") && short[0].contains("users_code_key"),
         "{short:?}"
     );
 }
@@ -831,6 +856,7 @@ fn test_compute_diff_detects_dropped_column() {
             table,
             field,
             field_def,
+            ..
         } => {
             assert_eq!(table, "users");
             assert_eq!(field, "email");
@@ -1115,7 +1141,7 @@ fn test_compute_diff_preserves_staging_while_unblocking_new_table() {
         "an unrelated staged drop must remain before the later column change: {operations:?}"
     );
     assert!(
-        matches!(operations.get(1), Some(MigrationOp::AddColumn { table, field }) if table == "z_parent" && field.name == "code"),
+        matches!(operations.get(1), Some(MigrationOp::AddColumn { table, field, .. }) if table == "z_parent" && field.name == "code"),
         "the referenced column must precede the new dependent table: {operations:?}"
     );
     assert!(
@@ -1376,6 +1402,7 @@ fn test_compute_diff_emits_create_tables_in_topological_order() {
             });
         }
         TableDef {
+            primary_key: None,
             name: name.to_string(),
             fields: vec![FieldDef {
                 name: "id".into(),
@@ -1430,6 +1457,7 @@ fn test_compute_diff_rejects_cyclic_foreign_keys() {
     // a → b → a cycle
     fn table_with_fk(name: &str, ref_table: &str) -> TableDef {
         TableDef {
+            primary_key: None,
             name: name.to_string(),
             fields: vec![FieldDef {
                 name: "id".into(),
@@ -1489,6 +1517,7 @@ fn test_compute_diff_emits_drop_tables_in_reverse_topological_order() {
             });
         }
         TableDef {
+            primary_key: None,
             name: name.to_string(),
             fields: vec![FieldDef {
                 name: "id".into(),
@@ -1575,6 +1604,7 @@ fn cyclic_table(name: &str, fk_refs: &[(&str, &str)]) -> TableDef {
         });
     }
     TableDef {
+        primary_key: None,
         name: name.to_string(),
         fields,
         indexes: vec![],
@@ -1622,7 +1652,7 @@ fn test_compute_diff_modify_column_in_cyclic_schema() {
     let add_columns: Vec<&str> = ops
         .iter()
         .filter_map(|op| match op {
-            MigrationOp::AddColumn { table, field } if table == "companies" => {
+            MigrationOp::AddColumn { table, field, .. } if table == "companies" => {
                 Some(field.name.as_str())
             }
             _ => None,
@@ -2617,4 +2647,391 @@ fn model_validation_accepts_inferred_opclass_extensions() {
         snapshot.validate_model_schema().unwrap();
         assert!(snapshot.required_extensions().is_empty());
     }
+}
+
+#[test]
+fn effective_database_keys_round_trip_and_compare_in_order() {
+    let mut old = Snapshot::new();
+    old.add_table(sample_table());
+    let legacy = old.to_json().unwrap();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&legacy).unwrap()["tables"]["users"]
+            .get("primary_key")
+            .is_none()
+    );
+    assert_eq!(
+        legacy,
+        Snapshot::from_json(&legacy).unwrap().to_json().unwrap()
+    );
+
+    let mut next = old.clone();
+    next.tables.get_mut("users").unwrap().primary_key = Some(vec!["id".into()]);
+    assert!(compute_diff(&old, &next).unwrap().is_empty());
+    for key in [vec!["id", "email"], vec!["email", "id"], vec![], vec!["id"]] {
+        next.tables.get_mut("users").unwrap().primary_key =
+            Some(key.into_iter().map(String::from).collect());
+        let ops = compute_diff(&old, &next).unwrap();
+        assert_eq!(ops.len(), 1);
+        oxyde_migrate::apply_operation(&mut old, &ops[0]).unwrap();
+        assert!(compute_diff(&old, &next).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn replacing_a_key_orders_new_and_removed_columns_and_replay_tracks_renames() {
+    let mut old = Snapshot::new();
+    let mut t = table_with_fields("items", &["a", "b"]);
+    t.primary_key = Some(vec!["a".into(), "b".into()]);
+    old.add_table(t.clone());
+    t.fields[1].name = "c".into();
+    t.primary_key = Some(vec!["a".into(), "c".into()]);
+    let mut new = Snapshot::new();
+    new.add_table(t);
+    let ops = compute_diff(&old, &new).unwrap();
+    assert!(matches!(
+        ops.as_slice(),
+        [
+            MigrationOp::AddColumn { .. },
+            MigrationOp::AlterPrimaryKey { .. },
+            MigrationOp::DropColumn { .. }
+        ]
+    ));
+    for op in ops {
+        oxyde_migrate::apply_operation(&mut old, &op).unwrap();
+    }
+    assert!(compute_diff(&old, &new).unwrap().is_empty());
+    oxyde_migrate::apply_operation(
+        &mut old,
+        &MigrationOp::RenameColumn {
+            table: "items".into(),
+            old_name: "c".into(),
+            new_name: "d".into(),
+            field_def: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(old.tables["items"].effective_key(), ["a", "d"]);
+    oxyde_migrate::apply_operation(
+        &mut old,
+        &MigrationOp::DropColumn {
+            drop_key_effects: None,
+            table: "items".into(),
+            field: "d".into(),
+            field_def: None,
+            defer_primary_key: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(old.tables["items"].effective_key(), Vec::<String>::new());
+}
+
+#[test]
+fn serial_type_changes_render_storage_types() {
+    let mut old = Snapshot::new();
+    old.add_table(sample_table());
+    for (db_type, rendered_type, resizes_sequence) in [
+        ("INTEGER", Some("INTEGER"), false),
+        ("SERIAL", Some("INTEGER"), true),
+        ("serial4", Some("INTEGER"), true),
+        ("SMALLSERIAL", Some("SMALLINT"), true),
+        ("serial2", Some("SMALLINT"), true),
+        ("BIGINT", None, false),
+        ("serial8", None, false),
+    ] {
+        let mut new = old.clone();
+        new.tables.get_mut("users").unwrap().fields[0].db_type = Some(db_type.into());
+        let ops = compute_diff(&old, &new).unwrap();
+        assert!(matches!(ops.as_slice(), [MigrationOp::AlterColumn { .. }]));
+        let expected = rendered_type.map(|typ| {
+            format!(r#"ALTER TABLE "users" ALTER COLUMN "id" TYPE {typ} USING "id"::text::{typ}"#)
+        });
+        let sql = ops[0].to_sql(Dialect::Postgres).unwrap();
+        if resizes_sequence {
+            assert_eq!(sql.len(), 1);
+            assert!(sql[0].contains(&expected.unwrap()));
+            assert!(sql[0].contains(&format!("ALTER SEQUENCE %s AS {}", rendered_type.unwrap())));
+        } else {
+            assert_eq!(sql, expected.into_iter().collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn widening_a_serial_column_also_widens_its_sequence() {
+    let mut bigserial = Snapshot::new();
+    bigserial.add_table(sample_table());
+    let mut smallserial = bigserial.clone();
+    smallserial.tables.get_mut("users").unwrap().fields[0].db_type = Some("SMALLSERIAL".into());
+
+    let ops = compute_diff(&smallserial, &bigserial).unwrap();
+    let sql = ops[0].to_sql(Dialect::Postgres).unwrap();
+    assert_eq!(sql.len(), 1);
+    assert!(sql[0].contains(r#"ALTER COLUMN "id" TYPE BIGINT"#));
+    assert!(sql[0].contains("ALTER SEQUENCE %s AS BIGINT"));
+}
+
+#[test]
+fn diff_rejects_adding_a_sequence_but_downgrade_can_reuse_one() {
+    let mut serial = Snapshot::new();
+    serial.add_table(sample_table());
+    let mut integer = serial.clone();
+    integer.tables.get_mut("users").unwrap().fields[0].db_type = Some("INTEGER".into());
+    assert!(compute_diff(&integer, &serial)
+        .unwrap_err()
+        .to_string()
+        .contains("sequence migration"));
+    let ops = compute_diff(&serial, &integer).unwrap();
+    let mut op = ops.into_iter().next().unwrap();
+    let MigrationOp::AlterColumn {
+        old_field,
+        new_field,
+        ..
+    } = &mut op
+    else {
+        panic!("expected alter_column");
+    };
+    std::mem::swap(old_field, new_field);
+    let sql = op.to_sql(Dialect::Postgres).unwrap();
+    assert_eq!(sql.len(), 1);
+    assert!(sql[0].starts_with("DO $$"));
+    assert!(
+        sql[0].contains(r#"pg_catalog.pg_get_serial_sequence(E'"users"', (E'id'::name)::text)"#)
+    );
+    assert!(sql[0].contains("adds a sequence; use an explicit sequence migration"));
+    assert!(sql[0].contains(r#"ALTER COLUMN "id" TYPE BIGINT"#));
+    assert!(sql[0].contains("ALTER SEQUENCE %s AS BIGINT"));
+    assert!(sql[0].contains("SET DEFAULT pg_catalog.nextval"));
+    assert!(!sql[0].contains("DROP DEFAULT"));
+}
+
+#[test]
+fn leaving_non_key_serial_can_restore_not_null() {
+    let mut table = table_with_fields("items", &["id"]);
+    table.fields[0].db_type = Some("SERIAL".into());
+    table.fields[0].nullable = true;
+    let mut old = Snapshot::new();
+    old.add_table(table);
+    let mut new = old.clone();
+    let field = &mut new.tables.get_mut("items").unwrap().fields[0];
+    field.db_type = Some("INTEGER".into());
+    field.nullable = false;
+
+    let ops = compute_diff(&old, &new).unwrap();
+    assert_eq!(
+        ops[0].to_sql(Dialect::Postgres).unwrap(),
+        [r#"ALTER TABLE "items" ALTER COLUMN "id" SET NOT NULL"#],
+    );
+}
+
+#[test]
+fn retained_foreign_keys_are_recreated_around_primary_key_changes() {
+    let mut readings = table_with_fields("readings", &["id", "observed_at", "code"]);
+    readings.fields[0].primary_key = true;
+    readings.fields[0].unique = true;
+    readings.fields[2].unique = true;
+    let mut alerts = table_with_fields("alerts", &["reading_id", "reading_code"]);
+    let affected = sample_foreign_key("alerts_reading", &["reading_id"], "readings", &["id"]);
+    let unaffected = sample_foreign_key("alerts_code", &["reading_code"], "readings", &["code"]);
+    alerts.foreign_keys = vec![affected.clone(), unaffected];
+    let mut old = Snapshot::new();
+    old.add_table(readings);
+    old.add_table(alerts);
+
+    for replacement in [vec!["id".into(), "observed_at".into()], vec![]] {
+        let mut new = old.clone();
+        new.tables.get_mut("readings").unwrap().primary_key = Some(replacement);
+        let ops = compute_diff(&old, &new).unwrap();
+        assert!(matches!(
+            ops.as_slice(),
+            [
+                MigrationOp::DropForeignKey { table, fk_def: Some(dropped), .. },
+                MigrationOp::AlterPrimaryKey { .. } | MigrationOp::DropPrimaryKey { .. },
+                MigrationOp::AddForeignKey { table: restored_table, fk },
+            ] if table == "alerts" && restored_table == table && dropped == &affected && fk == dropped
+        ));
+    }
+}
+
+#[test]
+fn self_referencing_foreign_key_is_recreated_around_primary_key_change() {
+    let mut nodes = table_with_fields("nodes", &["id", "tenant_id", "parent_id"]);
+    nodes.primary_key = Some(vec!["id".into()]);
+    nodes.fields[0].unique = true;
+    let parent = sample_foreign_key("nodes_parent", &["parent_id"], "nodes", &["id"]);
+    nodes.foreign_keys.push(parent.clone());
+    let mut old = Snapshot::new();
+    old.add_table(nodes);
+    let mut new = old.clone();
+    new.tables.get_mut("nodes").unwrap().primary_key = Some(vec!["id".into(), "tenant_id".into()]);
+
+    let ops = compute_diff(&old, &new).unwrap();
+    assert!(matches!(
+        ops.as_slice(),
+        [
+            MigrationOp::DropForeignKey { table, fk_def: Some(dropped), .. },
+            MigrationOp::AlterPrimaryKey { .. },
+            MigrationOp::AddForeignKey { table: restored_table, fk },
+        ] if table == "nodes" && restored_table == table && dropped == &parent && fk == dropped
+    ));
+}
+
+#[test]
+fn replacing_a_referenced_key_can_also_change_the_foreign_key_definition() {
+    let mut readings = table_with_fields("readings", &["id", "observed_at"]);
+    readings.primary_key = Some(vec!["id".into()]);
+    readings.fields[0].unique = true;
+    let mut alerts = table_with_fields("alerts", &["reading_id"]);
+    let mut fk = sample_foreign_key("alerts_reading", &["reading_id"], "readings", &["id"]);
+    fk.on_delete = Some("RESTRICT".into());
+    alerts.foreign_keys.push(fk.clone());
+    let mut old = Snapshot::new();
+    old.add_table(readings);
+    old.add_table(alerts);
+    let mut new = old.clone();
+    new.tables.get_mut("readings").unwrap().primary_key =
+        Some(vec!["id".into(), "observed_at".into()]);
+    new.tables.get_mut("alerts").unwrap().foreign_keys[0].on_delete = Some("CASCADE".into());
+
+    let ops = compute_diff(&old, &new).unwrap();
+    assert!(matches!(
+        ops.as_slice(),
+        [
+            MigrationOp::DropForeignKey { fk_def: Some(dropped), .. },
+            MigrationOp::AlterPrimaryKey { .. },
+            MigrationOp::AddForeignKey { fk: added, .. },
+        ] if dropped == &fk && added == &new.tables["alerts"].foreign_keys[0]
+    ));
+}
+
+#[test]
+fn replacing_a_primary_key_rebuilds_foreign_keys_to_a_subsumed_unique_constraint() {
+    let mut readings = table_with_fields("readings", &["id", "observed_at"]);
+    readings.primary_key = Some(vec!["id".into(), "observed_at".into()]);
+    readings.fields[0].unique = true;
+    let mut alerts = table_with_fields("alerts", &["reading_id"]);
+    alerts.foreign_keys.push(sample_foreign_key(
+        "alerts_reading",
+        &["reading_id"],
+        "readings",
+        &["id"],
+    ));
+    let mut old = Snapshot::new();
+    old.add_table(readings);
+    old.add_table(alerts);
+    let mut new = old.clone();
+    new.tables.get_mut("readings").unwrap().primary_key = Some(vec!["id".into()]);
+
+    let ops = compute_diff(&old, &new).unwrap();
+    assert!(matches!(
+        ops.as_slice(),
+        [
+            MigrationOp::DropForeignKey { fk_def: Some(dropped), .. },
+            MigrationOp::AlterPrimaryKey { effects: Some(effects), .. },
+            MigrationOp::AddForeignKey { fk, .. },
+        ] if effects.drop_unique == ["id"] && dropped == &old.tables["alerts"].foreign_keys[0] && fk == dropped
+    ));
+
+    new.tables.get_mut("readings").unwrap().fields[0].unique = false;
+    let ops = compute_diff(&old, &new).unwrap();
+    assert!(matches!(
+        ops.as_slice(),
+        [
+            MigrationOp::DropForeignKey { fk_def: Some(dropped), .. },
+            MigrationOp::AlterColumn { .. },
+            MigrationOp::AlterPrimaryKey { effects: Some(effects), .. },
+            MigrationOp::AddForeignKey { fk, .. },
+        ] if effects.drop_unique.is_empty() && dropped == &old.tables["alerts"].foreign_keys[0] && fk == dropped
+    ));
+}
+
+#[test]
+fn replacing_a_primary_key_creates_reordered_unique_index_before_readding_fk() {
+    let mut readings = table_with_fields("readings", &["id", "observed_at"]);
+    readings.primary_key = Some(vec!["id".into(), "observed_at".into()]);
+    let mut alerts = table_with_fields("alerts", &["reading_id", "observed_at"]);
+    alerts.foreign_keys.push(sample_foreign_key(
+        "alerts_reading",
+        &["reading_id", "observed_at"],
+        "readings",
+        &["id", "observed_at"],
+    ));
+    let mut old = Snapshot::new();
+    old.add_table(readings);
+    old.add_table(alerts);
+    let mut new = old.clone();
+    let readings = new.tables.get_mut("readings").unwrap();
+    readings.primary_key = Some(vec!["id".into()]);
+    readings.indexes.push(IndexDef {
+        name: "readings_observed_id_idx".into(),
+        fields: vec!["observed_at".into(), "id".into()],
+        unique: true,
+        nulls_not_distinct: false,
+        method: None,
+        where_clause: None,
+    });
+
+    let ops = compute_diff(&old, &new).unwrap();
+    assert!(matches!(
+        ops.as_slice(),
+        [
+            MigrationOp::DropForeignKey { .. },
+            MigrationOp::AlterPrimaryKey { .. },
+            MigrationOp::CreateIndex { .. },
+            MigrationOp::AddForeignKey { .. },
+        ]
+    ));
+}
+
+#[test]
+fn rebuilding_an_explicit_unique_index_detaches_only_referenced_foreign_keys() {
+    let mut nodes = table_with_fields("nodes", &["a", "b", "parent_a", "parent_b"]);
+    let fk = sample_foreign_key("parent", &["parent_a", "parent_b"], "nodes", &["a", "b"]);
+    nodes.foreign_keys.push(fk.clone());
+    nodes.indexes.push(IndexDef {
+        name: "unique_node".into(),
+        fields: vec!["b".into(), "a".into()],
+        unique: true,
+        nulls_not_distinct: false,
+        method: None,
+        where_clause: None,
+    });
+    let mut old = Snapshot::new();
+    old.add_table(nodes);
+
+    let mut new = old.clone();
+    new.tables.get_mut("nodes").unwrap().indexes[0].nulls_not_distinct = true;
+    let ops = compute_diff(&old, &new).unwrap();
+    assert!(matches!(ops.as_slice(), [
+        MigrationOp::DropForeignKey { fk_def: Some(old_fk), .. },
+        MigrationOp::DropIndex { .. }, MigrationOp::CreateIndex { .. },
+        MigrationOp::AddForeignKey { fk: new_fk, .. }
+    ] if old_fk == &fk && new_fk == &fk));
+
+    // Neither a child-side index nor a partial index backs the referenced key.
+    let nodes = old.tables.get_mut("nodes").unwrap();
+    nodes.primary_key = Some(fk.ref_columns.clone());
+    let mut local = nodes.indexes[0].clone();
+    local.name = "local_columns".into();
+    local.fields = vec!["parent_a".into(), "parent_b".into()];
+    nodes.indexes[0].where_clause = Some("a > 0".into());
+    nodes.indexes.push(local);
+    let mut new = old.clone();
+    new.tables.get_mut("nodes").unwrap().indexes.clear();
+    let ops = compute_diff(&old, &new).unwrap();
+    assert!(matches!(
+        ops.as_slice(),
+        [MigrationOp::DropIndex { .. }, MigrationOp::DropIndex { .. }]
+    ));
+}
+
+#[test]
+fn a_new_table_rejects_an_unknown_key_column_during_diff() {
+    let mut table = sample_table();
+    table.primary_key = Some(vec!["absent".into()]);
+    let mut new = Snapshot::new();
+    new.add_table(table);
+    assert!(compute_diff(&Snapshot::new(), &new)
+        .unwrap_err()
+        .to_string()
+        .contains("absent"));
 }

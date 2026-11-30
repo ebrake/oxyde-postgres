@@ -58,8 +58,8 @@
     },
     "0002_toggle_nulls.py": {
       "statements": [
-        "ALTER TABLE \"contacts_38e07b94\" DROP CONSTRAINT \"contacts_38e07b94_email_key\"",
-        "ALTER TABLE \"contacts_38e07b94\" ADD CONSTRAINT \"contacts_38e07b94_email_key\" UNIQUE NULLS NOT DISTINCT (\"email\")"
+        "DO $$\nDECLARE\n  unique_names name[];\n  unique_name name;\nBEGIN\n  LOCK TABLE \"contacts_38e07b94\" IN ACCESS EXCLUSIVE MODE;\n  SELECT array_agg(c.conname) INTO unique_names\n  FROM pg_catalog.pg_constraint c\n  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid\n  JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid\n  WHERE c.conrelid = E'\"contacts_38e07b94\"'::regclass AND c.contype = 'u'\n    AND a.attname = E'email'::name AND a.attnum > 0 AND NOT a.attisdropped\n    AND c.conkey = ARRAY[a.attnum] AND i.indnatts = 1 AND NOT c.condeferrable AND i.indnullsnotdistinct = false;\n  IF E'contacts_38e07b94_email_key'::name = ANY(unique_names) THEN\n    unique_name := E'contacts_38e07b94_email_key'::name;\n  ELSIF cardinality(unique_names) = 1 THEN\n    unique_name := unique_names[1];\n  ELSE\n    RAISE EXCEPTION 'Expected one tracked UNIQUE constraint for %.% (found %)',\n      E'\"contacts_38e07b94\"'::regclass, E'email', coalesce(cardinality(unique_names), 0);\n  END IF;\n  EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I RESTRICT', E'\"contacts_38e07b94\"'::regclass, unique_name);\nEND;\n$$",
+        "ALTER TABLE \"contacts_38e07b94\" ADD UNIQUE NULLS NOT DISTINCT (\"email\")"
       ]
     }
   },

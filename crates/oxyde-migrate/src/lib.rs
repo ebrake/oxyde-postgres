@@ -11,7 +11,7 @@ pub mod replay;
 
 pub use diff::compute_diff;
 pub use naming::infer_migration_name;
-pub use replay::{apply_operation, resolve_operation};
+pub use replay::{apply_operation, resolve_operation, RetainedSequences};
 
 // Contract types re-exported for convenience (canonical home: oxyde-codec).
 pub use oxyde_codec::{

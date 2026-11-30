@@ -440,6 +440,11 @@ def extract_current_schema(dialect: str = "postgres") -> dict[str, Any]:
 
         # Build table definition
         tables[meta.table_name] = {
+            **(
+                {"primary_key": list(meta.primary_key)}
+                if meta.primary_key is not None
+                else {}
+            ),
             "name": meta.table_name,
             "fields": fields,
             "indexes": indexes,

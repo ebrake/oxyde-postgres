@@ -129,6 +129,49 @@ class ModelMeta:
     virtual_fields: frozenset[str] = frozenset()
     relations: dict[str, RelationInfo] = dataclass_field(default_factory=dict)
     extra: dict[str, Any] = dataclass_field(default_factory=dict)
+    primary_key_fields: tuple[str, ...] | None = None
+    primary_key: tuple[str, ...] | None = None
+    _model: Any = dataclass_field(default=None, repr=False, compare=False)
+    _key_descriptor: Any = dataclass_field(default=None, repr=False, compare=False)
+
+    @property
+    def has_composite_key(self) -> bool:
+        return self.primary_key is not None and len(self.primary_key) > 1
+
+    @property
+    def key_descriptor(self) -> Any:
+        if self._key_descriptor is None:
+            import json
+
+            from oxyde.core import ModelKeys
+            from oxyde.migrations.extract import _extract_index_keys
+
+            columns = [
+                (f.db_column, f.primary_key, f.unique)
+                for f in self.field_metadata.values()
+                if is_column_field(f)
+            ]
+            indexes = [
+                {
+                    "name": index.name or "",
+                    "fields": _extract_index_keys(
+                        index, self._model, self.column_types or {}
+                    ),
+                    "unique": index.unique,
+                    "where": index.where,
+                }
+                for index in self.indexes
+                if index.unique
+            ]
+            self._key_descriptor = ModelKeys(
+                self._model.__qualname__, columns, json.dumps(indexes), self.primary_key
+            )
+        return self._key_descriptor
+
+    @property
+    def unique_key_sets(self) -> frozenset[frozenset[str]]:
+        return frozenset(frozenset(key) for key in self.key_descriptor.columns())
+
     # Cached IR type hints for Rust decoding (computed at finalization)
     column_types: dict[str, dict] | None = None
     text_columns: frozenset[str] = frozenset()
@@ -156,6 +199,11 @@ def is_column_field(meta: ColumnMeta) -> bool:
         or meta.extra.get("m2m")
         or meta.foreign_key is not None
     )
+
+
+def validate_conflict_target(model: Any, columns: list[str]) -> None:
+    """Validate physical target columns against model-declared unique keys."""
+    model._db_meta.key_descriptor.validate_conflict_target(columns)
 
 
 def db_column_for(model_class: Any, name: str) -> str:

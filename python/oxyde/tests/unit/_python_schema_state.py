@@ -47,6 +47,17 @@ def _replace_enum_values_in_spec(
     return spec
 
 
+def _inferred_key(table):
+    return [field["name"] for field in table["fields"] if field.get("primary_key")]
+
+
+def _set_key(table, key):
+    if key == _inferred_key(table):
+        table.pop("primary_key", None)
+    else:
+        table["primary_key"] = list(key)
+
+
 class SchemaState:
     """Represents database schema in memory.
 
@@ -106,12 +117,18 @@ class SchemaState:
             table = op["table"]
             self.tables[table["name"]] = {
                 "name": table["name"],
+                **({"primary_key": list(table["primary_key"])} if "primary_key" in table else {}),
                 "fields": list(table["fields"]),
                 "indexes": list(table.get("indexes", [])),
                 "foreign_keys": list(table.get("foreign_keys", [])),
                 "checks": list(table.get("checks", [])),
                 "comment": table.get("comment"),
             }
+
+        elif op_type in ("alter_primary_key", "drop_primary_key"):
+            table = self.tables.get(op["table"])
+            if table is not None:
+                _set_key(table, op.get("new", []))
 
         elif op_type == "drop_table":
             self.tables.pop(op["name"], None)
@@ -127,17 +144,25 @@ class SchemaState:
         elif op_type == "add_column":
             table_name = op["table"]
             if table_name in self.tables:
-                self.tables[table_name]["fields"].append(dict(op["field"]))
+                table = self.tables[table_name]
+                key = table.get("primary_key", _inferred_key(table))
+                table["fields"].append(dict(op["field"]))
+                if op.get("defer_primary_key"):
+                    _set_key(table, key)
 
         elif op_type == "drop_column":
             table_name = op["table"]
             field_name = op["field"]
             if table_name in self.tables:
+                table = self.tables[table_name]
+                key = table.get("primary_key", _inferred_key(table))
                 self.tables[table_name]["fields"] = [
                     f
                     for f in self.tables[table_name]["fields"]
                     if f["name"] != field_name
                 ]
+                if field_name in key:
+                    _set_key(table, [])
 
         elif op_type == "rename_column":
             table_name = op["table"]
@@ -146,6 +171,9 @@ class SchemaState:
             if table_name in self.tables:
                 for field in self.tables[table_name]["fields"]:
                     if field["name"] == old_name:
+                        table = self.tables[table_name]
+                        if "primary_key" in table:
+                            table["primary_key"] = [new_name if c == old_name else c for c in table["primary_key"]]
                         field["name"] = new_name
                         break
 
@@ -156,6 +184,11 @@ class SchemaState:
             if table_name in self.tables:
                 for field in self.tables[table_name]["fields"]:
                     if field["name"] == column_name:
+                        if "primary_key" in changes and field.get("primary_key") != changes["primary_key"]:
+                            table = self.tables[table_name]
+                            key = table.get("primary_key", _inferred_key(table))
+                            field["primary_key"] = changes["primary_key"]
+                            _set_key(table, key)
                         # Map changes keys to field keys
                         if "column_type" in changes:
                             field["column_type"] = changes["column_type"]

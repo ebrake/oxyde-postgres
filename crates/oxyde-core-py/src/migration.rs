@@ -95,26 +95,107 @@ pub(crate) fn migration_to_sql(operations_json: &str, dialect: &str) -> PyResult
         .map_err(|e| PyErr::new::<PyRuntimeError, _>(format!("Migration error: {e}")))
 }
 
+/// Validated once, then shared by all insert builders for this model.
+#[pyclass(frozen, module = "oxyde._oxyde_core")]
+pub(crate) struct ModelKeys {
+    table: String,
+    keys: oxyde_codec::UniqueKeys,
+}
+
+#[pymethods]
+impl ModelKeys {
+    #[new]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts Python sequences into Vec"
+    )]
+    #[pyo3(signature = (table, fields, indexes_json, primary_key=None))]
+    fn new(
+        table: String,
+        fields: Vec<(String, bool, bool)>,
+        indexes_json: &str,
+        primary_key: Option<Vec<String>>,
+    ) -> PyResult<Self> {
+        let indexes: Vec<oxyde_codec::IndexDef> =
+            serde_json::from_str(indexes_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let key = if let Some(columns) = primary_key {
+            oxyde_codec::validate_model_key(
+                &table,
+                &columns,
+                fields.iter().map(|(n, p, _)| (n.as_str(), *p)),
+            )
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            columns
+        } else {
+            fields
+                .iter()
+                .filter(|(_, p, _)| *p)
+                .map(|(n, _, _)| n.clone())
+                .collect()
+        };
+        let keys = oxyde_codec::UniqueKeys::from_columns(
+            &key,
+            fields.iter().map(|(n, _, u)| (n.as_str(), *u)),
+            &indexes,
+        );
+        Ok(Self { table, keys })
+    }
+
+    fn columns(&self) -> Vec<Vec<String>> {
+        self.keys.columns()
+    }
+
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts Python sequences into Vec"
+    )]
+    fn validate_conflict_target(&self, columns: Vec<String>) -> PyResult<()> {
+        if !self.keys.accepts(&columns) {
+            return Err(PyValueError::new_err(format!(
+                "invalid conflict target {columns:?} for {}: declared unique keys are {:?}",
+                self.table,
+                self.keys.columns()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Stateful, database-free schema replay shared by Python and Rust callers.
 #[pyclass(module = "oxyde._oxyde_core")]
 pub(crate) struct SchemaReplay {
     state: oxyde_migrate::Snapshot,
+    retained_sequences: Option<oxyde_migrate::RetainedSequences>,
 }
 
 #[pymethods]
 impl SchemaReplay {
     #[new]
-    fn new() -> Self {
+    #[pyo3(signature = (track_retained_sequences=false))]
+    fn new(track_retained_sequences: bool) -> Self {
         Self {
             state: oxyde_migrate::Snapshot::new(),
+            retained_sequences: track_retained_sequences
+                .then(oxyde_migrate::RetainedSequences::default),
         }
     }
 
     fn apply(&mut self, op_json: &str) -> PyResult<()> {
         let op = serde_json::from_str(op_json)
             .map_err(|e| PyValueError::new_err(format!("Failed to parse operation: {e}")))?;
-        oxyde_migrate::apply_operation(&mut self.state, &op)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+        let result = if let Some(retained) = &mut self.retained_sequences {
+            retained.apply_operation(&mut self.state, &op)
+        } else {
+            oxyde_migrate::apply_operation(&mut self.state, &op)
+        };
+        result.map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    fn retained_sequence_columns(&self) -> Vec<(&str, &str)> {
+        self.retained_sequences
+            .iter()
+            .flat_map(oxyde_migrate::RetainedSequences::columns)
+            .collect()
     }
 
     fn resolve(&self, op_json: &str) -> PyResult<String> {

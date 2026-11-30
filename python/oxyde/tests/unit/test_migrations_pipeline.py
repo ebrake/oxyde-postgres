@@ -18,11 +18,13 @@ import json
 from copy import deepcopy
 from decimal import Decimal
 from enum import Enum
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
 from pathlib import Path
 
 import pytest
 
-from oxyde import Field, Model
+from oxyde import Field, Index, Lower, Model
 from oxyde.core import migration_compute_diff, migration_to_sql
 from oxyde.migrations.context import MigrationContext
 from oxyde.migrations.extract import extract_current_schema
@@ -387,14 +389,14 @@ class TestAlterColumnDowngradePipeline:
             (
                 {"unique": False},
                 {"unique": True},
-                'ADD CONSTRAINT "coded_code_key" UNIQUE ("code")',
-                'DROP CONSTRAINT "coded_code_key"',
+                'ADD UNIQUE ("code")',
+                "DROP CONSTRAINT %I RESTRICT",
             ),
             (
                 {"unique": True},
                 {"unique": False},
-                'DROP CONSTRAINT "coded_code_key"',
-                'ADD CONSTRAINT "coded_code_key" UNIQUE ("code")',
+                "DROP CONSTRAINT %I RESTRICT",
+                'ADD UNIQUE ("code")',
             ),
             (
                 {"nullable": False},
@@ -1038,3 +1040,462 @@ class TestExtensionPipeline:
         assert ops == [{"type": "remove_extension_requirement", "name": "pg_trgm"}]
         assert up_sql == []
         assert down_sql == ['CREATE EXTENSION IF NOT EXISTS "pg_trgm"']
+
+
+def test_composite_key_model_migration_and_squash(tmp_path):
+    from oxyde.migrations.squash import squash_migrations
+    from types import SimpleNamespace
+
+    class Before(Model):
+        id: int | None = Field(default=None, db_pk=True)
+        part: int | None = Field(default=None, db_column="partition")
+
+        class Meta:
+            is_table = True
+            table_name = "observations"
+
+    class After(Model):
+        id: int | None = Field(default=None, db_pk=True)
+        part: int | None = Field(default=None, db_column="partition")
+
+        class Meta:
+            is_table = True
+            table_name = "observations"
+            primary_key = ("part", "id")
+
+    old = _snapshot_from_models([Before], "postgres")
+    target = _snapshot_from_models([After], "postgres")
+    assert target["tables"]["observations"]["primary_key"] == ["partition", "id"]
+    assert After._db_meta.pk_field == "id"
+
+    def diff(a, b):
+        return json.loads(migration_compute_diff(json.dumps(a), json.dumps(b)))
+
+    empty = {"version": 1, "tables": {}}
+    generate_migration_file(diff(empty, old), tmp_path, "initial")
+    change = generate_migration_file(diff(old, target), tmp_path, "change")
+    mod = load_migration_module(change)
+    assert mod is not None
+    assert diff(assert_migration_parity(mod, old), target) == []
+    assert (
+        diff(
+            assert_migration_parity(SimpleNamespace(upgrade=mod.downgrade), target), old
+        )
+        == []
+    )
+    assert diff(replay_migrations(str(tmp_path)), target) == []
+    squash_migrations(tmp_path)
+    assert diff(replay_migrations(str(tmp_path)), target) == []
+    dropped = generate_migration_file(diff(target, empty), tmp_path, "remove")
+    mod = load_migration_module(dropped)
+    assert mod is not None
+    down = mod.downgrade
+    assert diff(assert_migration_parity(SimpleNamespace(upgrade=down)), target) == []
+
+
+@pytest.mark.parametrize("key", [(), ("absent", "id"), ("id", "id"), ("part",)])
+def test_invalid_composite_declarations(key):
+    with pytest.raises(ValueError, match="primary key|primary_key|identity"):
+
+        class Invalid(Model):
+            id: int = Field(db_pk=True)
+            part: int
+
+            class Meta:
+                is_table = True
+                primary_key = key
+
+
+def test_conflict_target_uses_declared_unique_column_sets():
+    from oxyde.queries.insert import InsertQuery
+
+    class Entry(Model):
+        id: int = Field(db_pk=True)
+        part: int = Field(db_column="segment")
+        code: str = Field(db_unique=True)
+        label: str
+        nickname: str
+
+        class Meta:
+            is_table = True
+            primary_key = ("id", "part")
+            indexes = [
+                Index(("part", "label"), unique=True),
+                Index(("label",), unique=True, where="label IS NOT NULL"),
+                Index(("unmapped",), unique=True),
+                Index((Lower("nickname"),), name="ix_expr", unique=True),
+            ]
+
+    q = InsertQuery(Entry)
+    assert Entry._db_meta.unique_key_sets == {
+        frozenset(["id", "segment"]),
+        frozenset(["code"]),
+        frozenset(["segment", "label"]),
+    }
+    for target in [["part", "id"], ["code"], ["label", "part"]]:
+        conflict = q.on_conflict_do_select(target)._on_conflict
+        assert conflict is not None and conflict["action"] == "select"
+    for target in [
+        ["id"],
+        ["label"],
+        ["nickname"],
+        ["code", "code"],
+        ["id", "part", "code"],
+        ["absent"],
+        ["unmapped"],
+        [],
+    ]:
+        with pytest.raises(ValueError, match="invalid conflict target"):
+            q.on_conflict_do_select(target)
+    for action in [q.on_conflict_do_nothing, lambda: q.on_conflict_update(["code"])]:
+        with pytest.raises(ValueError, match="objects.create"):
+            action()
+
+
+def test_sqlmigrate_resolves_manual_drop_and_matches_execution(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from typer.testing import CliRunner
+    from oxyde.cli import migrations as cli
+
+    fields = [
+        dict(
+            name=c,
+            column_type={"kind": "big_integer"},
+            primary_key=False,
+            unique=False,
+            nullable=True,
+        )
+        for c in ["a", "b"]
+    ]
+    (tmp_path / "0001_init.py").write_text(
+        f"def upgrade(ctx):\n    ctx.create_table('events', {fields!r}, primary_key=['a','b'])\n"
+    )
+    (tmp_path / "0002_drop.py").write_text(
+        "depends_on = '0001_init'\ndef upgrade(ctx):\n    ctx.drop_primary_key('events')\n"
+    )
+    ctx = MigrationContext(mode="execute")
+    ctx.create_table("events", fields, primary_key=["a", "b"])
+    ctx.drop_primary_key("events")
+    monkeypatch.setattr(
+        cli,
+        "load_config_or_exit",
+        lambda: SimpleNamespace(migrations_dir=tmp_path, dialect="postgres"),
+    )
+    result = CliRunner().invoke(
+        cli.app, ["sqlmigrate", "0002_drop"], terminal_width=180
+    )
+    assert result.exit_code == 0, result.output
+    assert ctx._sql_statements[-1] in result.output
+    assert 'ALTER COLUMN "b" DROP NOT NULL' in ctx._sql_statements[-1]
+
+
+@pytest.mark.asyncio
+async def test_defaulted_composite_identity_rejects_singleton_save_before_dispatch():
+    from oxyde.tests.helpers import StubExecuteClient
+
+    class Defaulted(Model):
+        id: UUID = Field(default_factory=uuid4, db_pk=True)
+        part: int
+
+        class Meta:
+            is_table = True
+            primary_key = ("id", "part")
+
+    client = StubExecuteClient([])
+    with pytest.raises(ValueError, match=r"objects.create\(\).*db_unique=True"):
+        await Defaulted(part=1).save(client=client)
+    assert client.calls == []
+
+
+def test_identityless_composite_and_manual_keyless_override():
+    from oxyde.queries.insert import InsertQuery
+
+    class Natural(Model):
+        tenant: int
+        code: str
+
+        class Meta:
+            is_table = True
+            primary_key = ("tenant", "code")
+
+    assert Natural._db_meta.pk_field is None
+    assert Natural._db_meta.primary_key == ("tenant", "code")
+    assert (
+        InsertQuery(Natural).values(tenant=1, code="a").to_ir().get("pk_column") is None
+    )
+
+    target = _enum_snapshot(["draft"])
+    state = SchemaState()
+    state.apply_operation(
+        {"type": "create_table", "table": target["tables"]["articles"]}
+    )
+    state.apply_operation({"type": "drop_primary_key", "table": "articles"})
+    assert state.tables["articles"]["primary_key"] == []
+    ops = json.loads(
+        migration_compute_diff(json.dumps(state.to_snapshot()), json.dumps(target))
+    )
+    assert [(op["type"], op["new"]) for op in ops] == [("alter_primary_key", ["id"])]
+
+
+def test_serial_nonkey_still_allows_explicit_drop_not_null():
+    field = dict(
+        name="n",
+        column_type={"kind": "big_integer"},
+        db_type="serial",
+        primary_key=False,
+        nullable=False,
+        unique=False,
+    )
+    ctx = MigrationContext(mode="execute")
+    ctx.create_table("s", [field])
+    ctx.alter_column("s", "n", nullable=True)
+    assert ctx._sql_statements[-1] == 'ALTER TABLE "s" ALTER COLUMN "n" DROP NOT NULL'
+
+
+@pytest.mark.parametrize("old_type,new_type", [(None, "INTEGER"), ("INTEGER", None)])
+def test_makemigrations_serial_type_change(tmp_path, monkeypatch, old_type, new_type):
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from oxyde.cli import migrations as cli
+
+    class Before(Model):
+        id: int = Field(db_pk=True, db_type=old_type)
+
+        class Meta:
+            is_table = True
+            table_name = "readings"
+
+    class After(Model):
+        id: int = Field(db_pk=True, db_type=new_type)
+
+        class Meta:
+            is_table = True
+            table_name = "readings"
+
+    before = _snapshot_from_models([Before], "postgres")
+    generate_migration_file(
+        [{"type": "create_table", "table": before["tables"]["readings"]}],
+        tmp_path,
+        "initial",
+    )
+    _snapshot_from_models([After], "postgres")
+    monkeypatch.setattr(cli, "import_models", lambda _: 1)
+    monkeypatch.setattr(
+        cli,
+        "load_config_or_exit",
+        lambda: SimpleNamespace(models=[], migrations_dir=tmp_path, dialect="postgres"),
+    )
+    result = CliRunner().invoke(cli.app, ["makemigrations", "--dry-run"])
+    if new_type is None:
+        assert result.exit_code == 1, result.output
+        assert "explicit sequence migration" in result.output
+    else:
+        assert result.exit_code == 0, result.output
+        assert "Found 1 operation(s)" in result.output
+        assert "alter_column" in result.output
+
+
+def test_alter_inferred_primary_key_checks_for_legacy_unique():
+    class Before(Model):
+        id: UUID = Field(db_pk=True, db_unique=True)
+
+        class Meta:
+            is_table = True
+            table_name = "items"
+
+    class After(Model):
+        id: UUID = Field(db_pk=True)
+
+        class Meta:
+            is_table = True
+            table_name = "items"
+
+    old = _snapshot_from_models([Before], "postgres")
+    new = _snapshot_from_models([After], "postgres")
+    ops = json.loads(migration_compute_diff(json.dumps(old), json.dumps(new)))
+    assert [op["type"] for op in ops] == ["alter_column"]
+    assert ops[0]["key_columns"] == ["id"]
+    cleanup = migration_to_sql(json.dumps(ops), "postgres")
+    assert len(cleanup) == 1
+    assert "IF legacy_policy IS NOT NULL THEN" in cleanup[0]
+    assert 'DROP CONSTRAINT "items_id_key" RESTRICT' in cleanup[0]
+
+    ctx = MigrationContext(mode="execute")
+    ctx.create_table("items", old["tables"]["items"]["fields"])
+    create = ctx._sql_statements[:]
+    ctx.alter_column("items", "id", unique=False)
+    assert ctx._sql_statements == create + cleanup
+    field = ctx._get_schema_state().get_field("items", "id")
+    assert field is not None and field["unique"] is False
+
+
+@pytest.mark.parametrize(
+    "key,message",
+    [
+        (("missing",), r"Invalid.Meta.primary_key: 'missing'"),
+        ((), "must contain at least one field name"),
+        (("id", "id"), "cannot contain duplicate field names"),
+    ],
+)
+def test_invalid_key_fails_before_forward_ref_finalization(key, message):
+    from oxyde.models.registry import registered_tables
+
+    with pytest.raises(ValueError, match=message):
+
+        class Invalid(Model):
+            id: int = Field(db_pk=True)
+            relation: Later
+
+            class Meta:
+                is_table = True
+                primary_key = key
+
+    class Later(Model):
+        id: int = Field(db_pk=True)
+
+        class Meta:
+            is_table = True
+
+    assert Later in registered_tables().values()
+    assert Later._db_meta.pk_field == "id"
+
+
+def test_deferred_key_error_keeps_parent_and_finalized_child(monkeypatch):
+    from oxyde.models import base
+    from oxyde.models.registry import register_table, registered_tables
+
+    if TYPE_CHECKING:
+        DeferredKeyTarget = Model
+
+    class Bad(Model):
+        target: DeferredKeyTarget
+
+        class Meta:
+            is_table = True
+            primary_key = ("target_missing",)
+
+    class Child(Model):
+        target: DeferredKeyTarget
+
+        class Meta:
+            is_table = True
+            primary_key = ("target_id",)
+
+    assert not Bad.__fk_fields_resolved__
+    assert not Child.__fk_fields_resolved__
+
+    def register_parent(model, *, overwrite=False):
+        register_table(model, overwrite=overwrite)
+        # The class statement binds Parent only after the metaclass returns.
+        monkeypatch.setitem(globals(), "DeferredKeyTarget", model)
+
+    monkeypatch.setattr(base, "register_table", register_parent)
+    with pytest.raises(
+        ValueError, match=r"Bad.Meta.primary_key: 'target_missing'"
+    ) as error:
+
+        class Parent(Model):
+            id: int = Field(db_pk=True)
+
+            class Meta:
+                is_table = True
+
+    parent = globals()["DeferredKeyTarget"]
+    tables = registered_tables()
+    assert parent in tables.values() and parent._db_meta.pk_field == "id"
+    assert Child in tables.values() and Child._db_meta.primary_key == ("target_id",)
+    fk = Child._db_meta.field_metadata["target"].foreign_key
+    assert fk is not None and tables[fk.target] is parent
+    assert Bad not in tables.values()
+    assert not getattr(error.value, "__notes__", ())
+
+
+def test_deferred_key_errors_report_all_unregistered_models(monkeypatch):
+    from oxyde.models import base
+    from oxyde.models.registry import register_table, registered_tables
+
+    if TYPE_CHECKING:
+        DeferredErrorTarget = Model
+
+    class BadFirst(Model):
+        target: DeferredErrorTarget
+
+        class Meta:
+            is_table = True
+            primary_key = ("target_first_missing",)
+
+    class BadSecond(Model):
+        target: DeferredErrorTarget
+
+        class Meta:
+            is_table = True
+            primary_key = ("target_second_missing",)
+
+    def register_parent(model, *, overwrite=False):
+        register_table(model, overwrite=overwrite)
+        monkeypatch.setitem(globals(), "DeferredErrorTarget", model)
+
+    monkeypatch.setattr(base, "register_table", register_parent)
+    with pytest.raises(ValueError, match=r"Meta.primary_key") as error:
+
+        class Parent(Model):
+            id: int = Field(db_pk=True)
+
+            class Meta:
+                is_table = True
+
+    first, second = (
+        (BadFirst, BadSecond)
+        if "BadFirst" in str(error.value)
+        else (BadSecond, BadFirst)
+    )
+    [note] = error.value.__notes__
+    assert f"{second.__module__}.{second.__qualname__} was unregistered" in note
+    assert f"{second.__qualname__}.Meta.primary_key" in note
+    assert "is not a stored model field" in note
+    assert first not in registered_tables().values()
+    assert second not in registered_tables().values()
+
+
+@pytest.mark.parametrize(
+    "key,summary",
+    [
+        (("id", "part"), "alter_primary_key items ['id'] -> ['id', 'part']"),
+        (None, "drop_primary_key items ['id']"),
+    ],
+)
+def test_makemigrations_shows_primary_key_change(tmp_path, monkeypatch, key, summary):
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from oxyde.cli import migrations as cli
+
+    class Before(Model):
+        id: UUID = Field(db_pk=True)
+        part: int
+
+        class Meta:
+            is_table = True
+            table_name = "items"
+
+    before = _snapshot_from_models([Before], "postgres")
+    generate_migration_file(
+        [{"type": "create_table", "table": before["tables"]["items"]}],
+        tmp_path,
+        "initial",
+    )
+    after = deepcopy(before)
+    after["tables"]["items"]["primary_key"] = list(key or ())
+    monkeypatch.setattr("oxyde.migrations.extract_current_schema", lambda **_: after)
+    monkeypatch.setattr(cli, "import_models", lambda _: 1)
+    monkeypatch.setattr(
+        cli,
+        "load_config_or_exit",
+        lambda: SimpleNamespace(models=[], migrations_dir=tmp_path, dialect="postgres"),
+    )
+    result = CliRunner().invoke(cli.app, ["makemigrations", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert summary in result.output

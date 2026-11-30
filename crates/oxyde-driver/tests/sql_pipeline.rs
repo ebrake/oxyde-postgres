@@ -282,6 +282,7 @@ async fn postgres_joined_aggregate_pipeline() {
             table: "authors".into(),
             source_column: "author_id".into(),
             target_column: "id".into(),
+            target_default_collation: false,
             pk_column: None,
             result_prefix: "author".into(),
             columns: vec![JoinColumn {

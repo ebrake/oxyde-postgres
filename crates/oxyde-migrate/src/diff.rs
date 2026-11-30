@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::Result;
 use oxyde_codec::{
-    ColumnTypeSpec, EnumFieldRef, ForeignKeyDef, IndexDef, MigrateError, MigrationOp, Snapshot,
-    TableDef,
+    ColumnTypeSpec, EnumFieldRef, FieldDef, ForeignKeyDef, IndexDef, MigrateError, MigrationOp,
+    Snapshot, TableDef,
 };
 
 /// Topologically sort table names so that referenced tables come before
@@ -163,6 +163,25 @@ fn contains_enum_type(spec: &ColumnTypeSpec) -> bool {
     }
 }
 
+fn column_type_changes(old: &FieldDef, new: &FieldDef) -> bool {
+    column_type_requires_alter(&old.column_type, &new.column_type)
+        || db_type_requires_alter(
+            &old.column_type,
+            &new.column_type,
+            old.db_type.as_deref(),
+            new.db_type.as_deref(),
+        )
+}
+
+fn retypes_outgoing_key_member(
+    old: &FieldDef,
+    new: &FieldDef,
+    before: &[String],
+    after: &[String],
+) -> bool {
+    before.contains(&old.name) && !after.contains(&new.name) && column_type_changes(old, new)
+}
+
 fn scalar_enum_name(spec: &ColumnTypeSpec) -> Option<&str> {
     match spec {
         ColumnTypeSpec::Enum { name, .. } => Some(name),
@@ -227,6 +246,15 @@ fn index_covers_columns(index: &IndexDef, columns: &[String]) -> bool {
             .eq(columns.iter().map(String::as_str))
 }
 
+fn index_can_back_fk(index: &IndexDef, fk: &ForeignKeyDef) -> bool {
+    // PostgreSQL accepts a referenced unique index in any column order.
+    index.unique
+        && index.normalized_where_clause().is_none()
+        && index.fields.len() == fk.ref_columns.len()
+        && index.leading_columns().collect::<BTreeSet<_>>()
+            == fk.ref_columns.iter().map(String::as_str).collect()
+}
+
 fn index_supports_fk(
     index_table: &str,
     index: &IndexDef,
@@ -234,12 +262,12 @@ fn index_supports_fk(
     fk: &ForeignKeyDef,
 ) -> bool {
     (index_table == fk_table && index_covers_columns(index, &fk.columns))
-        || (index_table == fk.ref_table && index_covers_columns(index, &fk.ref_columns))
+        || (index_table == fk.ref_table && index_can_back_fk(index, fk))
 }
 
 fn added_or_altered_column(op: &MigrationOp) -> Option<(&str, &str)> {
     match op {
-        MigrationOp::AddColumn { table, field } => Some((table, &field.name)),
+        MigrationOp::AddColumn { table, field, .. } => Some((table, &field.name)),
         MigrationOp::AlterColumn {
             table,
             new_field: Some(new_field),
@@ -252,6 +280,54 @@ fn added_or_altered_column(op: &MigrationOp) -> Option<(&str, &str)> {
 fn fk_uses_column(fk_table: &str, fk: &ForeignKeyDef, table: &str, column: &str) -> bool {
     (fk_table == table && fk.columns.iter().any(|name| name == column))
         || (fk.ref_table == table && fk.ref_columns.iter().any(|name| name == column))
+}
+
+fn references_replaced_key(fk: &ForeignKeyDef, old: &Snapshot, new: &Snapshot) -> bool {
+    let (Some(old_table), Some(new_table)) =
+        (old.tables.get(&fk.ref_table), new.tables.get(&fk.ref_table))
+    else {
+        return false;
+    };
+    let old_key = old_table.effective_key();
+    let new_key = new_table.effective_key();
+    if old_key != new_key
+        && !old_key.is_empty()
+        && old_key.iter().collect::<BTreeSet<_>>() == fk.ref_columns.iter().collect()
+    {
+        return true;
+    }
+    if old_table.indexes.iter().any(|old_index| {
+        index_can_back_fk(old_index, fk)
+            && !new_table
+                .indexes
+                .iter()
+                .any(|index| old_index.semantically_eq(index))
+    }) {
+        return true;
+    }
+    let [column] = fk.ref_columns.as_slice() else {
+        return false;
+    };
+    let old_field = old_table.fields.iter().find(|field| &field.name == column);
+    let new_field = new_table.fields.iter().find(|field| &field.name == column);
+    // Historical ALTERs could install a redundant UNIQUE on the scalar PK.
+    if old_key == fk.ref_columns
+        && old_field.is_some_and(|f| f.unique)
+        && new_field.is_some_and(|f| !f.unique)
+    {
+        return true;
+    }
+    let policy = |field: Option<&FieldDef>, key: &[String]| {
+        field
+            .filter(|f| f.independent_unique(key))
+            .map(|f| f.nulls_not_distinct)
+    };
+    let before = policy(old_field, &old_key);
+    let during = policy(new_field, &old_key);
+    let after = policy(new_field, &new_key);
+    // AlterColumn can replace the old UNIQUE. The PK change can then subsume
+    // a UNIQUE that exists at the time of the replacement.
+    (before.is_some() && before != during) || (during.is_some() && after.is_none())
 }
 
 fn add_dependency(prerequisites: &mut [BTreeSet<usize>], before: usize, after: usize) {
@@ -313,6 +389,57 @@ fn order_generated_operations(operations: Vec<MigrationOp>) -> Result<Vec<Migrat
     let mut prerequisites = vec![BTreeSet::new(); operations.len()];
 
     for (after, operation) in operations.iter().enumerate() {
+        let key_change = match operation {
+            MigrationOp::AlterPrimaryKey {
+                table, old, new, ..
+            } => Some((table, old.as_deref().unwrap_or_default(), new.as_slice())),
+            MigrationOp::DropPrimaryKey { table, old, .. } => {
+                Some((table, old.as_deref().unwrap_or_default(), &[][..]))
+            }
+            _ => None,
+        };
+        if let Some((table, old, new)) = key_change {
+            for (i, other) in operations.iter().enumerate() {
+                match other {
+                    MigrationOp::AlterColumn {
+                        table: t,
+                        old_field: Some(before),
+                        new_field: Some(next),
+                        ..
+                    } if t == table && retypes_outgoing_key_member(before, next, old, new) => {
+                        add_dependency(&mut prerequisites, after, i);
+                    }
+                    MigrationOp::AddColumn { table: t, .. }
+                    | MigrationOp::AlterColumn { table: t, .. }
+                        if t == table =>
+                    {
+                        add_dependency(&mut prerequisites, i, after);
+                    }
+                    MigrationOp::DropColumn {
+                        table: t, field, ..
+                    } if t == table && old.contains(field) => {
+                        add_dependency(&mut prerequisites, after, i);
+                    }
+                    MigrationOp::DropForeignKey {
+                        fk_def: Some(fk), ..
+                    } if fk.ref_table == *table => add_dependency(&mut prerequisites, i, after),
+                    MigrationOp::AddForeignKey { fk, .. } if fk.ref_table == *table => {
+                        add_dependency(&mut prerequisites, after, i);
+                    }
+                    MigrationOp::DropTable { table: Some(t), .. }
+                        if t.foreign_keys.iter().any(|fk| fk.ref_table == *table) =>
+                    {
+                        add_dependency(&mut prerequisites, i, after);
+                    }
+                    MigrationOp::CreateTable { table: t }
+                        if t.foreign_keys.iter().any(|fk| fk.ref_table == *table) =>
+                    {
+                        add_dependency(&mut prerequisites, after, i);
+                    }
+                    _ => {}
+                }
+            }
+        }
         match operation {
             MigrationOp::CreateTable { table } => {
                 for fk in &table.foreign_keys {
@@ -560,6 +687,11 @@ pub fn compute_diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<MigrationOp>> 
     let mut dependency_drops = Vec::new();
     let mut column_changes = Vec::new();
     let mut dependency_adds = Vec::new();
+    for table in new.tables.values() {
+        if let Some(key) = table.primary_key.as_ref().filter(|key| !key.is_empty()) {
+            table.validate_key(key)?;
+        }
+    }
     let old_enums = collect_enum_defs(old)?;
     let new_enums = collect_enum_defs(new)?;
 
@@ -638,10 +770,60 @@ pub fn compute_diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<MigrationOp>> 
     for name in modified {
         let new_table = &new.tables[name];
         if let Some(old_table) = old.tables.get(name) {
+            let old_key = old_table.effective_key();
+            let new_key = new_table.effective_key();
+            if old_key != new_key {
+                // All added and altered columns exist at replacement time. Old
+                // key members scheduled for removal still exist as well.
+                let mut fields = new_table.fields.clone();
+                for field in &mut fields {
+                    if let Some(previous) = old_table.fields.iter().find(|f| f.name == field.name) {
+                        if retypes_outgoing_key_member(previous, field, &old_key, &new_key) {
+                            *field = previous.clone();
+                        }
+                    }
+                }
+                fields.extend(
+                    old_table
+                        .fields
+                        .iter()
+                        .filter(|f| {
+                            old_key.contains(&f.name)
+                                && !new_table.fields.iter().any(|n| n.name == f.name)
+                        })
+                        .cloned(),
+                );
+                let effects = Some(oxyde_codec::KeyEffects::between(
+                    &fields, &old_key, &new_key,
+                ));
+                let reverse_effects = Some(oxyde_codec::KeyEffects::between(
+                    &fields, &new_key, &old_key,
+                ));
+                let old = (!old_key.is_empty()).then(|| old_key.clone());
+                let op = if new_key.is_empty() {
+                    MigrationOp::DropPrimaryKey {
+                        table: name.clone(),
+                        old,
+                        effects,
+                        reverse_effects,
+                    }
+                } else {
+                    MigrationOp::AlterPrimaryKey {
+                        table: name.clone(),
+                        old,
+                        new: new_key.clone(),
+                        effects,
+                        reverse_effects,
+                    }
+                };
+                column_changes.push(op);
+            }
             // Compare fields - find added columns
             for new_field in &new_table.fields {
                 if !old_table.fields.iter().any(|f| f.name == new_field.name) {
                     column_changes.push(MigrationOp::AddColumn {
+                        defer_primary_key: new_field.primary_key
+                            && (new_table.primary_key.is_some() || old_key != new_key),
                         table: name.clone(),
                         field: new_field.clone(),
                     });
@@ -652,6 +834,9 @@ pub fn compute_diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<MigrationOp>> 
             for old_field in &old_table.fields {
                 if !new_table.fields.iter().any(|f| f.name == old_field.name) {
                     column_changes.push(MigrationOp::DropColumn {
+                        drop_key_effects: None,
+                        defer_primary_key: old_field.primary_key
+                            && (old_table.primary_key.is_some() || old_key != new_key),
                         table: name.clone(),
                         field: old_field.name.clone(),
                         field_def: Some(old_field.clone()),
@@ -664,14 +849,7 @@ pub fn compute_diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<MigrationOp>> 
                 if let Some(old_field) = old_table.fields.iter().find(|f| f.name == new_field.name)
                 {
                     // Check if type changed using column_type or db_type
-                    let type_changed =
-                        column_type_requires_alter(&old_field.column_type, &new_field.column_type)
-                            || db_type_requires_alter(
-                                &old_field.column_type,
-                                &new_field.column_type,
-                                old_field.db_type.as_deref(),
-                                new_field.db_type.as_deref(),
-                            );
+                    let type_changed = column_type_changes(old_field, new_field);
 
                     let nullable_changed = old_field.nullable != new_field.nullable;
                     let default_changed = old_field.default != new_field.default;
@@ -683,13 +861,30 @@ pub fn compute_diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<MigrationOp>> 
                         || old_field.max_digits != new_field.max_digits
                         || old_field.decimal_places != new_field.decimal_places;
 
-                    if type_changed
+                    let identity_changed = old_field.primary_key != new_field.primary_key;
+                    if new_field.creates_sequence() && !old_field.creates_sequence() {
+                        return Err(MigrateError::DiffError(format!(
+                            "column {name}.{} adds a sequence; use an explicit sequence migration",
+                            new_field.name
+                        )));
+                    }
+                    if identity_changed
+                        || type_changed
                         || nullable_changed
                         || default_changed
                         || unique_changed
                         || constraints_changed
                     {
+                        let active_key = if retypes_outgoing_key_member(
+                            old_field, new_field, &old_key, &new_key,
+                        ) {
+                            Some(new_key.clone())
+                        } else {
+                            old_key.contains(&old_field.name).then(|| old_key.clone())
+                        };
                         column_changes.push(MigrationOp::AlterColumn {
+                            legacy_scalar_unique: false,
+                            key_columns: active_key,
                             column: None,
                             changes: None,
                             table: name.clone(),
@@ -757,19 +952,30 @@ pub fn compute_diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<MigrationOp>> 
                 }
             }
 
-            // Find dropped foreign keys
+            // Drop removed or changed FKs and detach retained FKs from replaced keys.
             for old_fk in &old_table.foreign_keys {
-                if !new_table
+                match new_table
                     .foreign_keys
                     .iter()
-                    .any(|fk| fk.name == old_fk.name)
+                    .find(|fk| fk.name == old_fk.name)
                 {
-                    dependency_drops.push(MigrationOp::DropForeignKey {
-                        table: name.clone(),
-                        name: old_fk.name.clone(),
-                        fk_def: Some(old_fk.clone()),
-                    });
+                    None => {}
+                    Some(new_fk)
+                        if !new_fk.semantically_eq(old_fk)
+                            || references_replaced_key(old_fk, old, new) =>
+                    {
+                        dependency_adds.push(MigrationOp::AddForeignKey {
+                            table: name.clone(),
+                            fk: new_fk.clone(),
+                        });
+                    }
+                    _ => continue,
                 }
+                dependency_drops.push(MigrationOp::DropForeignKey {
+                    table: name.clone(),
+                    name: old_fk.name.clone(),
+                    fk_def: Some(old_fk.clone()),
+                });
             }
 
             // Find dropped and changed check constraints
@@ -843,4 +1049,85 @@ pub fn compute_diff(old: &Snapshot, new: &Snapshot) -> Result<Vec<MigrationOp>> 
     }
 
     order_generated_operations(ops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn foreign_key_snapshot() -> Snapshot {
+        serde_json::from_str(
+            r#"{
+                "version": 1,
+                "tables": {
+                    "parents": {
+                        "name": "parents",
+                        "fields": [
+                            {"name": "id", "column_type": {"kind": "big_integer"}, "nullable": false, "primary_key": true, "unique": false},
+                            {"name": "code", "column_type": {"kind": "big_integer"}, "nullable": false, "primary_key": false, "unique": true}
+                        ],
+                        "indexes": []
+                    },
+                    "children": {
+                        "name": "children",
+                        "fields": [
+                            {"name": "parent_id", "column_type": {"kind": "big_integer"}, "nullable": true, "primary_key": false, "unique": false}
+                        ],
+                        "indexes": [],
+                        "foreign_keys": [{
+                            "name": "fk_children_parent_id",
+                            "columns": ["parent_id"],
+                            "ref_table": "parents",
+                            "ref_columns": ["id"],
+                            "on_delete": "CASCADE"
+                        }]
+                    }
+                }
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn changed_foreign_key_is_dropped_then_recreated() {
+        let old = foreign_key_snapshot();
+        let old_fk = &old.tables["children"].foreign_keys[0];
+        for replacement in [
+            ForeignKeyDef {
+                on_delete: Some("SET NULL".into()),
+                ..old_fk.clone()
+            },
+            ForeignKeyDef {
+                ref_columns: vec!["code".into()],
+                ..old_fk.clone()
+            },
+        ] {
+            let mut new = old.clone();
+            new.tables.get_mut("children").unwrap().foreign_keys[0] = replacement.clone();
+            let ops = compute_diff(&old, &new).unwrap();
+            assert!(
+                matches!(
+                    ops.as_slice(),
+                    [
+                        MigrationOp::DropForeignKey { table: drop_table, name, fk_def: Some(dropped) },
+                        MigrationOp::AddForeignKey { table: add_table, fk: added },
+                    ] if drop_table == "children" && add_table == "children"
+                        && name == &old_fk.name && dropped == old_fk && added == &replacement
+                ),
+                "{ops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn equivalent_foreign_key_actions_do_not_change_schema() {
+        let old = foreign_key_snapshot();
+        assert!(compute_diff(&old, &old).unwrap().is_empty());
+
+        let mut new = old.clone();
+        let fk = &mut new.tables.get_mut("children").unwrap().foreign_keys[0];
+        fk.on_delete = Some(" cascade ".into());
+        fk.on_update = Some(" no action ".into());
+        assert!(compute_diff(&old, &new).unwrap().is_empty());
+    }
 }

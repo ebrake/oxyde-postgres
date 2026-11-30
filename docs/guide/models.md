@@ -41,10 +41,51 @@ class User(Model):
 |---------|------|---------|-------------|
 | `table_name` | `str` | Class name | Database table name |
 | `schema` | `str` | None | Database schema |
+| `primary_key` | `tuple[str, ...]` or `list[str]` | Inferred from `db_pk` | Stored model fields forming the ordered database primary key |
 | `indexes` | `list[Index]` | `[]` | Composite indexes |
 | `extensions` | `tuple[str, ...]` or `list[str]` | `()` | Additional PostgreSQL extension requirements; known operator classes and types are inferred |
 | `constraints` | `list[Check]` | `[]` | CHECK constraints |
-| `unique_together` | `list[tuple]` | `[]` | Composite unique constraints |
+| `unique_together` | `list[tuple]` | `[]` | Metadata only. Declare `Index(("a", "b"), unique=True)` to enforce composite uniqueness. |
+
+### Composite database primary keys
+
+```python
+from datetime import datetime
+
+class Reading(Model):
+    id: int | None = Field(default=None, db_pk=True)
+    observed_at: datetime
+    value: float
+
+    class Meta:
+        is_table = True
+        primary_key = ("id", "observed_at")
+```
+
+PostgreSQL enforces uniqueness of the pair and makes both columns non-null.
+The integer `id` still gets its own sequence. Use model field names in
+`Meta.primary_key`, including the stored synthetic field for a foreign key.
+Oxyde maps these names to database columns in the declared order.
+
+A model can declare this key without a `db_pk`. A fully loaded instance then
+uses the insert path on `save()`. A partially loaded instance cannot be
+saved, and `delete()` and `refresh()` require a scalar identity. Use a
+filtered queryset to update or delete a specific row. When supplied, the
+`db_pk` field must belong to the declared key. Existing-row `save()`, `delete()`
+and `bulk_update()` use only the scalar identity in their filters.
+Repeated identity values can update or delete several rows and can make
+`refresh()` ambiguous. Bulk insert matches returned identities as scalars,
+so partial returns can leave repeated keys unmatched.
+
+For instance methods to identify exactly one row, declare `db_unique=True`
+on the identity. Otherwise use the original values of every component:
+
+```python
+await Reading.objects.filter(id=reading.id, observed_at=original_time).update(value=3.5)
+```
+
+An FK to a composite-key model can reference a separately unique column,
+including a scalar identity declared unique.
 
 ## Type Annotations
 
