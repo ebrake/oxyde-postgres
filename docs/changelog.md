@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1 — Database hydration memory
+
+- Database reads and writes share compiled list validators across single-row
+  and batch hydration, private-state tracking, and owned projections. Models
+  compile a separate key-tracking validator only when both modes are used.
+- Writes reuse Pydantic's model serializer when database serialization needs
+  no alias specialization.
+
 ## 0.7.0 — Composite primary keys and TimescaleDB hypertables
 
 - Table models can declare an ordered database primary key with `Meta.primary_key`.
