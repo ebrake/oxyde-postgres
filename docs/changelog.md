@@ -7,6 +7,20 @@
   compile a separate key-tracking validator only when both modes are used.
 - Writes reuse Pydantic's model serializer when database serialization needs
   no alias specialization.
+- Projected reads check primary-key presence once per batch. Prefetch can
+  use a returned column to match related rows and omit it from the model
+  dictionaries during materialization.
+
+### Read benchmarks
+
+| Workload | Metric | 0.7.0 | 0.7.1 with projected reads | Reduction |
+| :--- | :--- | ---: | ---: | ---: |
+| Text-key prefetch, 1,000 parents and 40,000 children | Median latency | 34.86 ms | 32.54 ms | 6.6% |
+
+Both release builds ran against local PostgreSQL 18 on macOS arm64 with
+CPython 3.15.2. The benchmark alternated build order across three pairs of
+fresh processes. The table reports the median of three process medians,
+each measured over 30 queries after five warm-ups.
 
 ## 0.7.0 — Composite primary keys and TimescaleDB hypertables
 
