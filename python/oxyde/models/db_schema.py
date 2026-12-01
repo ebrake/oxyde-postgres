@@ -6,13 +6,16 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, LiteralString, TypeVar, cast, overload
 
 from pydantic import AliasPath
 from pydantic_core import (
+    InitErrorDetails,
+    PydanticCustomError,
     PydanticUndefined,
     SchemaSerializer,
     SchemaValidator,
+    ValidationError,
     core_schema,
 )
 
@@ -36,7 +39,19 @@ class _InitResult:
 
 
 _INIT_RESULT: ContextVar[_InitResult | None] = ContextVar("_INIT_RESULT", default=None)
-_BUILT: ContextVar[list[Model] | None] = ContextVar("_BUILT", default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class _HydrationMode:
+    track_pk: bool = False
+    track_private: bool = False
+    built: list[Model] | None = None
+
+
+_DEFAULT_MODE = _HydrationMode()
+_HYDRATION_MODE: ContextVar[_HydrationMode] = ContextVar(
+    "_HYDRATION_MODE", default=_DEFAULT_MODE
+)
 
 
 def _capture_init_result(
@@ -57,7 +72,7 @@ def _record_built_model(
     data: Any, handler: core_schema.ValidatorFunctionWrapHandler
 ) -> Any:
     instance = handler(data)
-    built = _BUILT.get()
+    built = _HYDRATION_MODE.get().built
     if built is not None and instance is not data:
         built.append(instance)
     return instance
@@ -156,7 +171,7 @@ class _DatabaseSchemas:
         self.nodes = _outer_nodes(model, canonical)
         self.model = model
         self.has_provenance = any(_is_provenance_wrap(node) for node in self.nodes)
-        self.can_skip_provenance = (
+        can_skip_provenance = (
             self.has_provenance
             and not model.__pydantic_custom_init__
             and not any(
@@ -165,8 +180,8 @@ class _DatabaseSchemas:
                 for node in self.nodes
             )
         )
-        self.pk_field = model._db_meta.pk_field if self.can_skip_provenance else None
-        self.can_replace = False
+        self.pk_field = model._db_meta.pk_field if can_skip_provenance else None
+        can_replace = False
         for node in self.nodes:
             tag = node["type"]
             if tag == "model":
@@ -174,8 +189,9 @@ class _DatabaseSchemas:
             if tag in ("function-after", "function-wrap", "function-plain") and (
                 not _is_provenance_wrap(node)
             ):
-                self.can_replace = True
+                can_replace = True
                 break
+        self.needs_built_recording = can_replace or model.__new__ is not object.__new__
         self.initializer_aliases: dict[str, list[list[str | int]]] = {}
         self.colliding_aliases: list[list[tuple[AliasPath, str | None]]] = []
         if (
@@ -184,11 +200,24 @@ class _DatabaseSchemas:
             and self.nodes[-1]["type"] == "model-fields"
         ):
             self._prepare_initializer_aliases(self.nodes[-1]["fields"])
-        self.custom_init_schemas: dict[
-            tuple[bool, bool, bool], core_schema.CoreSchema
-        ] = {}
-        self.validators: dict[tuple[bool, bool, bool, bool], SchemaValidator] = {}
+        self.validators: dict[bool, SchemaValidator] = {}
         self.serializer: SchemaSerializer | None = None
+        self.reuse_serializer = not any(
+            node["type"] == "json-or-python"
+            or (
+                node["type"] == "model-fields"
+                and (
+                    any(
+                        "serialization_alias" in field
+                        for field in node["fields"].values()
+                    )
+                    or any(
+                        "alias" in field for field in node.get("computed_fields", ())
+                    )
+                )
+            )
+            for node in self.nodes
+        )
 
     def _prepare_initializer_aliases(self, fields: dict[str, Schema]) -> None:
         for name, field in fields.items():
@@ -331,21 +360,12 @@ class _DatabaseSchemas:
             self.nodes[model_index:],
         )
 
-    def _custom_init_schema(
-        self, track_pk: bool, track_private: bool, record_built: bool
-    ) -> core_schema.CoreSchema:
+    def _custom_init_schema(self, track_pk: bool) -> core_schema.CoreSchema:
         from oxyde.models.base import _PK_VALIDATION, _pk_provenance_wrap
-
-        key = (track_pk, track_private, record_built)
-        schema = self.custom_init_schemas.get(key)
-        if schema is not None:
-            return schema
 
         split = self._split_custom_init()
         if split is None:
-            return self._specialize(
-                self.nodes, track_pk=track_pk, track_private=track_private
-            )
+            return self._specialize(self.nodes, track_pk=track_pk, track_private=True)
         outer, inner, model_nodes = split
         definitions = [node for node in outer if node["type"] == "definitions"]
 
@@ -355,10 +375,10 @@ class _DatabaseSchemas:
             initializer_schema = self._specialize(
                 nodes,
                 track_pk=track_pk,
-                track_private=track_private,
+                track_private=True,
                 use_custom_init=False,
                 name_first=name_first,
-                record_built=record_built and not name_first,
+                record_built=self.needs_built_recording and not name_first,
             )
             if capture_result:
                 initializer_schema = core_schema.no_info_wrap_validator_function(
@@ -372,7 +392,7 @@ class _DatabaseSchemas:
                 initializer_schema = self._specialize(
                     definitions,
                     track_pk=track_pk,
-                    track_private=track_private,
+                    track_private=True,
                     inner_schema=initializer_schema,
                 )
             return SchemaValidator(initializer_schema, _use_prebuilt=False)
@@ -380,22 +400,28 @@ class _DatabaseSchemas:
         initializer = compile_initializer(
             inner, capture_result=len(inner) > len(model_nodes), name_first=True
         )
-        fallback = compile_initializer(
-            model_nodes, capture_result=False, name_first=False
-        )
+        fallback: SchemaValidator | None = None
         model = self.model
         allocate = cast("Callable[..., Model]", model.__new__)
         pk_field = model._db_meta.pk_field if track_pk else None
 
         def _construct(row: Any) -> Model:
+            nonlocal fallback
             if not isinstance(row, dict):
                 # Pydantic's custom-init path also skips __init__ when the
                 # input cannot be unpacked as keyword arguments.
+                if fallback is None:
+                    with _CACHE_LOCK:
+                        if fallback is None:
+                            fallback = compile_initializer(
+                                model_nodes, capture_result=False, name_first=False
+                            )
                 return cast("Model", fallback.validate_python(row))
+            built = _HYDRATION_MODE.get().built
             instance = allocate(model, **row)
             before = (
                 getattr(instance, "__pydantic_fields_set__", None)
-                if record_built
+                if built is not None
                 else None
             )
             # BaseModel.__init__ reads the validator from self, so nested
@@ -408,13 +434,11 @@ class _DatabaseSchemas:
             finally:
                 instance.__dict__.pop("__pydantic_validator__", None)
                 _INIT_RESULT.reset(token)
-            if not record_built and pk_field is None:
+            if built is None and pk_field is None:
                 return slot.result
             fields_set = getattr(instance, "__pydantic_fields_set__", None)
-            if record_built and (before is None or fields_set is not before):
-                built = _BUILT.get()
-                if built is not None:
-                    built.append(instance)
+            if built is not None and (before is None or fields_set is not before):
+                built.append(instance)
 
             # The initializer has already restored key membership. Track it
             # again for outer wraps, unless __init__ explicitly set the key.
@@ -428,51 +452,40 @@ class _DatabaseSchemas:
                     tracked.append((instance, pk_field))
             return slot.result
 
-        schema = self._specialize(
+        return self._specialize(
             outer,
             track_pk=track_pk,
-            track_private=track_private,
+            track_private=True,
             inner_schema=core_schema.no_info_plain_validator_function(_construct),
         )
-        self.custom_init_schemas[key] = schema
-        return schema
 
-    def _validator(
-        self,
-        *,
-        many: bool,
-        track_pk: bool,
-        track_private: bool,
-        record_built: bool = False,
-    ) -> SchemaValidator:
-        key = (many, track_pk, track_private, record_built)
-        compiled = self.validators.get(key)
+    def _validator(self, track_pk: bool) -> SchemaValidator:
+        # A separate key-tracking list schema keeps the common full-row path
+        # free of a Python callback for each supplied primary key.
+        compiled = self.validators.get(track_pk)
         if compiled is not None:
             return compiled
         with _CACHE_LOCK:
-            compiled = self.validators.get(key)
+            compiled = self.validators.get(track_pk)
             if compiled is None:
                 schema: core_schema.CoreSchema
                 config = None
                 if self.model.__pydantic_custom_init__:
-                    schema = self._custom_init_schema(
-                        track_pk, track_private, record_built
-                    )
-                    name = self.model.__name__
+                    schema = self._custom_init_schema(track_pk)
                     config = core_schema.CoreConfig(
-                        title=f"list[{name}]" if many else name
+                        title=f"list[{self.model.__name__}]"
                     )
                 else:
                     schema = self._specialize(
                         self.nodes,
                         track_pk=track_pk,
-                        track_private=track_private,
-                        record_built=record_built,
+                        track_private=True,
+                        record_built=self.needs_built_recording,
                     )
-                if many:
-                    schema = core_schema.list_schema(schema)
-                compiled = SchemaValidator(schema, config, _use_prebuilt=False)
-                self.validators[key] = compiled
+                compiled = SchemaValidator(
+                    core_schema.list_schema(schema), config, _use_prebuilt=False
+                )
+                self.validators[track_pk] = compiled
         return compiled
 
     def validate(
@@ -482,18 +495,32 @@ class _DatabaseSchemas:
         many: bool,
         track_pk: bool,
         track_private: bool = False,
-        record_built: bool = False,
+        built: list[Model] | None = None,
     ) -> Any:
-        validator = self._validator(
-            many=many,
-            track_pk=track_pk,
-            track_private=track_private,
-            record_built=record_built,
+        validator = self._validator(track_pk)
+        mode = (
+            _HydrationMode(track_pk, track_private, built)
+            if track_pk or track_private or built is not None
+            else _DEFAULT_MODE
         )
-        return validator.validate_python(data)
+        token = _HYDRATION_MODE.set(mode) if mode is not _HYDRATION_MODE.get() else None
+        try:
+            if many:
+                return validator.validate_python(data)
+            try:
+                return validator.validate_python([data])[0]
+            except ValidationError as error:
+                raise _single_row_validation_error(error) from None
+        finally:
+            if token is not None:
+                _HYDRATION_MODE.reset(token)
 
     def dump(self, instance: Model, exclude: set[str] | None) -> dict[str, Any]:
-        serializer = self.serializer
+        serializer = (
+            self.model.__pydantic_serializer__
+            if self.reuse_serializer
+            else self.serializer
+        )
         if serializer is None:
             with _CACHE_LOCK:
                 serializer = self.serializer
@@ -507,6 +534,25 @@ class _DatabaseSchemas:
             dict[str, Any],
             serializer.to_python(instance, mode="python", exclude=exclude),
         )
+
+
+def _single_row_validation_error(error: ValidationError) -> ValidationError:
+    # A single-row caller has no batch index in its error locations.
+    details: list[InitErrorDetails] = []
+    for item in error.errors():
+        kind: str | PydanticCustomError = item["type"]
+        if "url" not in item:
+            kind = PydanticCustomError(
+                cast(LiteralString, kind),
+                cast(LiteralString, item["msg"]),
+                item.get("ctx"),
+            )
+        detail = InitErrorDetails(type=kind, loc=item["loc"][1:], input=item["input"])
+        if "ctx" in item:
+            detail["ctx"] = item["ctx"]
+        details.append(detail)
+    title = error.title.removeprefix("list[").removesuffix("]")
+    return ValidationError.from_exception_data(title, details)
 
 
 _CACHE: dict[type[Model], _DatabaseSchemas] = {}
@@ -555,18 +601,12 @@ def _validate_db_rows(
     meta = model._db_meta
     track_persisted = meta.has_composite_key and meta.pk_field is None
     built_by_id = None
-    if (owned or track_persisted) and (
-        schemas.can_replace or model.__new__ is not object.__new__
-    ):
+    if (owned or track_persisted) and schemas.needs_built_recording:
         built: list[Model] = []
-        token = _BUILT.set(built)
-        try:
-            models = cast(
-                list[TModel],
-                schemas.validate(rows, many=True, track_pk=track_pk, record_built=True),
-            )
-        finally:
-            _BUILT.reset(token)
+        models = cast(
+            list[TModel],
+            schemas.validate(rows, many=True, track_pk=track_pk, built=built),
+        )
         # Keep strong references so these IDs remain valid during stamping.
         built_by_id = {id(instance): instance for instance in built}
     else:

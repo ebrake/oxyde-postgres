@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import warnings
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -21,6 +22,7 @@ from pydantic_core import core_schema
 
 from oxyde import Field, Model
 from oxyde.exceptions import ManagerError
+from oxyde.models import db_schema
 from oxyde.models.db_schema import (
     _database_schemas,
     _dump_db_fields,
@@ -464,9 +466,7 @@ async def test_custom_init_restores_pk_provenance_before_super_returns(assign_in
     assert ("id" in loaded.model_fields_set) is assign_in_init
 
     if assign_in_init:
-        client = StubExecuteClient(
-            [{"columns": ["id", "name"], "rows": [[7, "row"]]}]
-        )
+        client = StubExecuteClient([{"columns": ["id", "name"], "rows": [[7, "row"]]}])
         await loaded.save(client=client)
         assert client.calls[0]["op"] == "update"
 
@@ -934,7 +934,9 @@ def test_fk_model_keeps_constructor_signature_and_plain_db_schema():
     nodes = _outer_nodes(HydrationPost, dict(schema))
     model = next(node for node in nodes if node["type"] == "model")
     assert "post_init" not in model
-    assert all("validation_alias" not in field for field in nodes[-1]["fields"].values())
+    assert all(
+        "validation_alias" not in field for field in nodes[-1]["fields"].values()
+    )
 
 
 def test_fk_alias_adds_no_db_initializer_wrapper():
@@ -985,18 +987,52 @@ async def test_join_hydration_does_not_assign_fk_fields(monkeypatch):
     assert all(post.model_fields_set == {"id", "author"} for post in posts)
 
 
-def test_plain_owned_validation_reuses_validator_without_recorder():
-    rows = [{"id": 1, "name": "saved"}]
-    _validate_db_rows(HiddenKey, rows)
-    schemas = _database_schemas(HiddenKey)
-    validators = schemas.validators.copy()
+@pytest.mark.parametrize("custom_init", [False, True])
+def test_fk_heavy_hydration_reuses_compiled_database_schemas(monkeypatch, custom_init):
+    class Portfolio(Model):
+        id: int = Field(default=1, db_pk=True)
+        featured: HydrationPost | None = None
+        recent: HydrationPost | None = None
+        owner: HydrationAuthor | None = None
+        reviewer: HydrationAuthor | None = None
+        _notes: list[str] = PrivateAttr(default_factory=list)
 
-    (instance,), built = _validate_db_rows(HiddenKey, rows, owned=True)
+        class Meta:
+            is_table = True
 
-    assert instance.name == "saved"
-    assert built is None
-    assert schemas.validators == validators
-    assert all(not key[-1] for key in validators)
+        if custom_init:
+
+            def __init__(self, **data):
+                super().__init__(**data)
+
+        @model_validator(mode="after")
+        def annotate_row(self):
+            self._notes.append("validated")
+            return self
+
+    compile_validator = Mock(wraps=db_schema.SchemaValidator)
+    compile_serializer = Mock(wraps=db_schema.SchemaSerializer)
+    monkeypatch.setattr(db_schema, "SchemaValidator", compile_validator)
+    monkeypatch.setattr(db_schema, "SchemaSerializer", compile_serializer)
+    post = {"id": 2, "author": {"id": 3}}
+    row = {"id": 9, "featured": post, "recent": post, "owner": {"id": 3}}
+    default_key_row = {key: value for key, value in row.items() if key != "id"}
+
+    assert _validate_db_rows(Portfolio, [row])[0].id == 9
+    assert _validate_db_row(Portfolio, row).id == 9
+    assert (
+        "id" not in _validate_db_rows(Portfolio, [default_key_row])[0].model_fields_set
+    )
+    assert "id" not in _validate_db_row(Portfolio, default_key_row).model_fields_set
+    assert _validate_db_row(Portfolio, row, track_private=True)._notes == ["validated"]
+    (instance,), built = _validate_db_rows(Portfolio, [row], owned=True)
+    assert built == {id(instance): instance}
+    assert _dump_db_fields(instance)["id"] == 9
+
+    # Plain models compile one list per key-tracking mode. Custom constructors
+    # always track key provenance and also need a validator for super().__init__().
+    assert compile_validator.call_count == 2
+    assert compile_serializer.call_count == 0
 
 
 @pytest.mark.parametrize("operation", ["create", "save", "bulk"])

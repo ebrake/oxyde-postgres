@@ -94,7 +94,10 @@ from pydantic import (
     GetCoreSchemaHandler,
     ValidatorFunctionWrapHandler,
 )
-from pydantic._internal._model_construction import ModelMetaclass
+from pydantic._internal._model_construction import (
+    ModelMetaclass,
+    init_private_attributes,
+)
 from pydantic.errors import PydanticUndefinedAnnotation
 from pydantic.fields import FieldInfo, PydanticUndefined
 from pydantic_core import core_schema
@@ -106,6 +109,7 @@ if TYPE_CHECKING:
     from oxyde.queries.manager import QueryManager
 
 from oxyde.exceptions import FieldError, ManagerError, NotFoundError
+from oxyde.models.db_schema import _HYDRATION_MODE, _capture_private_defaults
 from oxyde.models.field import Field, OxydeFieldInfo
 from oxyde.models.metadata import (
     ColumnMeta,
@@ -521,13 +525,14 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
         self.model_post_init(context)
 
     def _capture_private_before_post_init(self, context: Any, /) -> None:
-        from pydantic._internal._model_construction import init_private_attributes
-
-        from oxyde.models.db_schema import _capture_private_defaults
-
-        init_private_attributes(self, context)
-        _capture_private_defaults(self)
-        self._capture_pk_before_post_init(context)
+        mode = _HYDRATION_MODE.get()
+        if mode.track_private:
+            init_private_attributes(self, context)
+            _capture_private_defaults(self)
+        if mode.track_pk:
+            self._capture_pk_before_post_init(context)
+        else:
+            self.model_post_init(context)
 
     def __setattr__(self, name: str, value: Any) -> None:
         assigned = _PRIVATE_ASSIGNMENTS.get()
