@@ -62,6 +62,7 @@ async def test_oid8_result_preserves_unsigned_range(db):
 async def test_create_post_with_related_author(db):
     author = await create_author(db)
     post = await Post.objects.create(title="New post", author=author, using=db.name)
+    assert post.author is author
     stored = await Post.objects.get(id=post.id, using=db.name)
     assert stored.author_id == author.id
 
