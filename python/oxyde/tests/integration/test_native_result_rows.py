@@ -8,7 +8,7 @@ from uuid import UUID
 
 import pytest
 import pytest_asyncio
-from pydantic import BeforeValidator, Json, field_validator
+from pydantic import BeforeValidator, Json, field_validator, model_validator
 from pydantic_core import core_schema
 
 from oxyde import Avg, Field, Max, Min, Model, Sum, atomic
@@ -39,6 +39,16 @@ class NativeResultChild(Model):
     class Meta:
         is_table = True
         table_name = "native_result_child"
+
+
+class NativeChainNode(Model):
+    id: int = Field(db_pk=True)
+    parent: "NativeChainNode | None" = None
+    label: str
+
+    class Meta:
+        is_table = True
+        table_name = "native_chain_nodes"
 
 
 def assert_typed_equal(native, wire):
@@ -113,6 +123,104 @@ async def test_native_select_matches_messagepack_models_values_and_joins(db):
         assert first.parent.uuid_val == token
         assert orphan.parent is None
         assert first.stamp.tzinfo is timezone.utc
+
+
+@pytest.mark.asyncio
+async def test_flat_native_join_resolves_each_level_and_missing_ancestors(db):
+    register_table(NativeChainNode, overwrite=True)
+    await execute_raw(
+        "CREATE TABLE native_chain_nodes (id bigint PRIMARY KEY, parent_id bigint, label text)",
+        client=db,
+    )
+    await execute_raw(
+        "INSERT INTO native_chain_nodes VALUES "
+        "(1, NULL, 'one'), (2, 1, 'two'), (3, 2, 'three'), "
+        "(4, 3, 'four'), (5, 3, 'five')",
+        client=db,
+    )
+    query = NativeChainNode.objects.join("parent__parent__parent").order_by("id")
+    flat = await query.fetch_rows(db)
+    wire = await query.fetch_rows(BytesOnlyClient(db))
+    assert_typed_equal(flat, wire)
+    assert list(flat[0]) == list(wire[0])
+    assert [row["parent__parent__parent__label"] for row in flat] == [
+        None, None, None, "one", "one",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["model_validator", "field_validator", "post_init"])
+async def test_nested_join_resolves_replaced_parent_after_child_validation(db, hook):
+    roots = []
+
+    def replace_posts():
+        for root in roots:
+            root.post = canonical
+
+    class JoinAuthor(Model):
+        id: int = Field(db_pk=True)
+
+        if hook == "model_validator":
+            @model_validator(mode="after")
+            def replace(self):
+                replace_posts()
+                return self
+
+        if hook == "field_validator":
+            @field_validator("id", mode="before")
+            @classmethod
+            def replace(cls, value):
+                replace_posts()
+                return value
+
+        if hook == "post_init":
+            def model_post_init(self, context):
+                replace_posts()
+
+        class Meta:
+            is_table = True
+            table_name = "join_hook_authors"
+
+    class JoinPost(Model):
+        id: int = Field(db_pk=True)
+        author: JoinAuthor | None = None
+
+        class Meta:
+            is_table = True
+            table_name = "join_hook_posts"
+
+    class JoinComment(Model):
+        id: int = Field(db_pk=True)
+        post: JoinPost | None = None
+
+        def model_post_init(self, context):
+            roots.append(self)
+
+        class Meta:
+            is_table = True
+            table_name = "join_hook_comments"
+
+    for model in (JoinAuthor, JoinPost, JoinComment):
+        register_table(model, overwrite=True)
+    for sql in (
+        "CREATE TABLE join_hook_authors (id bigint PRIMARY KEY)",
+        "CREATE TABLE join_hook_posts (id bigint PRIMARY KEY, author_id bigint)",
+        "CREATE TABLE join_hook_comments (id bigint PRIMARY KEY, post_id bigint)",
+        "INSERT INTO join_hook_authors VALUES (1)",
+        "INSERT INTO join_hook_posts VALUES (2, 1)",
+        "INSERT INTO join_hook_comments VALUES (3, 2), (4, 2)",
+    ):
+        await execute_raw(sql, client=db)
+
+    query = JoinComment.objects.join("post__author").order_by("id")
+    for client in (db, BytesOnlyClient(db)):
+        roots.clear()
+        canonical = JoinPost(id=2)
+        first, second = await query.all(client=client)
+        assert first.post is second.post is canonical
+        assert canonical.author is not None
+        assert canonical.author.id == 1
+        assert "author" in canonical.model_fields_set
 
 
 @pytest.mark.asyncio

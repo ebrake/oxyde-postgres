@@ -57,7 +57,8 @@ fn relations_for(ir: &QueryIR) -> Option<Vec<RelationInfo>> {
     ir.joins.as_ref().map(|joins| {
         joins
             .iter()
-            .map(|join| {
+            .enumerate()
+            .map(|(index, join)| {
                 let pk_column = join.pk_column_name();
                 // The encoder reports an out-of-range index if the pk is missing.
                 let pk_index = join
@@ -67,6 +68,11 @@ fn relations_for(ir: &QueryIR) -> Option<Vec<RelationInfo>> {
                     .unwrap_or(join.columns.len());
                 RelationInfo {
                     prefix: join.result_prefix.clone(),
+                    parent_index: join.parent.as_ref().and_then(|alias| {
+                        joins[..index]
+                            .iter()
+                            .position(|parent| parent.alias == *alias)
+                    }),
                     pk_index,
                     field_names: join.columns.iter().map(|c| c.field.clone()).collect(),
                     column_types: join

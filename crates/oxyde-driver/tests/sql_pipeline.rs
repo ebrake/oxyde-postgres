@@ -81,6 +81,7 @@ async fn postgres_dedup_uses_field_names_for_truncated_join_labels() {
     let sql = format!(r#"SELECT 1 AS id, 2 AS "{prefix}__id", 'Acme' AS "{prefix}__name""#);
     let relations = [RelationInfo {
         prefix: prefix.clone(),
+        parent_index: None,
         pk_index: 0,
         field_names: vec!["id".into(), "name".into()],
         column_types: vec![None, None],

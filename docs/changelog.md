@@ -10,17 +10,35 @@
 - Projected reads check primary-key presence once per batch. Prefetch can
   use a returned column to match related rows and omit it from the model
   dictionaries during materialization.
+- Native nested joins can store and attach one reference per distinct parent.
+  The driver builds these references as it decodes rows and reuses the
+  previous lookup when a joined key repeats. If a validation hook can change
+  an attached link, hydration resolves the parent from the returned graph.
+- Native flat reads reuse each parent reference while materializing a row,
+  so reference expansion scales linearly with join depth.
 
 ### Read benchmarks
 
-| Workload | Metric | 0.7.0 | 0.7.1 with projected reads | Reduction |
+| Workload | Metric | 0.7.0 | 0.7.1 | Reduction |
 | :--- | :--- | ---: | ---: | ---: |
-| Text-key prefetch, 1,000 parents and 40,000 children | Median latency | 34.86 ms | 32.54 ms | 6.6% |
+| Text-key prefetch, 1,000 parents and 40,000 children | Median latency | 34.28 ms | 32.01 ms | 6.6% |
+| Nested join, 500 authors, 4,000 posts, and 32,000 comments | Median latency | 63.09 ms | 56.89 ms | 9.8% |
+| Nested join, 50,000 authors, 400,000 posts, and 3.2 million comments | Median peak client RSS | 3,741.3 MiB | 3,600.8 MiB | 140.5 MiB (3.8%) |
+| Flat join, 32,000 comments with posts and authors | Median latency | 59.18 ms | 37.47 ms | 36.7% |
+| Flat eight-level self-join, 64,000 rows | Median latency | 208.0 ms | 113.0 ms | 45.7% |
+| Flat eight-level self-join, 64,000 rows | Median peak client RSS | 172.3 MiB | 136.5 MiB | 35.8 MiB (20.8%) |
 
-Both release builds ran against local PostgreSQL 18 on macOS arm64 with
-CPython 3.15.2. The benchmark alternated build order across three pairs of
-fresh processes. The table reports the median of three process medians,
-each measured over 30 queries after five warm-ups.
+The `release-reads` benchmark in `scripts/benchmark_nested_rows.py` seeded and
+analyzed one dedicated PostgreSQL 18.7 instance on macOS arm64. Before each
+measurement, the runner warmed the same table and index pages with `pg_prewarm`,
+then started a fresh CPython 3.15.2 process. Each workload used six matched
+trial sets with balanced build order.
+
+For the workloads shown, each process ran 30 text-key prefetches, 35 joins
+over the first 32,000 comments, 13 eight-level self-joins, or one 50,000-author
+join. Latency is the median of the process medians. Peak client RSS is the
+median of the process high-water marks. Each reported result improved in all
+six trials.
 
 ## 0.7.0 — Composite primary keys and TimescaleDB hypertables
 
