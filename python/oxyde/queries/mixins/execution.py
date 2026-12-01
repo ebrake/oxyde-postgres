@@ -26,8 +26,10 @@ from oxyde.queries._result_set import (
     MsgpackResultSet,
     RelationResult,
     ResultSet,
+    _remap_columns,
     _supports_execute_rows,
     fetch_result,
+    project_rows,
 )
 from oxyde.queries.base import (
     SupportsExecute,
@@ -246,15 +248,12 @@ def _matched_values(
     )
 
 
-def _hydrate_prefetch_rows(
+def _project_prefetch_rows(
     model: type[Model], result: ResultSet, *labels: str | None
-) -> list[Model]:
-    rows = result.dicts(_remap_columns(result.columns, model))
-    for row in rows:
-        for label in labels:
-            if label is not None:
-                row.pop(label, None)
-    return _validate_db_rows(model, rows)
+) -> tuple[list[dict[str, Any]], set[str] | None]:
+    columns = result.columns
+    skip = {i for i, column in enumerate(columns) if column in labels}
+    return project_rows(result, model, columns, skip, labels)
 
 
 def _attach_prefetch(
@@ -270,14 +269,6 @@ def _attach_prefetch(
             setter(parent, list(values))
         else:
             parent.__dict__[relation] = list(values)
-
-
-def _remap_columns(columns: list[str], model_class: type[Model]) -> list[str]:
-    """Remap db_column names to field names using cached reverse_column_map."""
-    rmap = model_class._db_meta.reverse_column_map
-    if not rmap:
-        return columns
-    return [rmap.get(c, c) for c in columns]
 
 
 def _merge_relation_columns(
@@ -504,9 +495,7 @@ class ExecutionMixin(Generic[TModel]):
         result = await fetch_result(
             client, self._build_ir(for_models=True, result_kinds=True)
         )
-        columns = _remap_columns(result.columns, model_class)
-        rows = result.dicts(columns)
-        legacy = isinstance(result, MsgpackResultSet) and result.legacy_rows is not None
+        rows, projected_fields = project_rows(result, model_class, result.columns)
         relations = {
             spec.result_prefix: result.relation(spec.result_prefix)
             for spec in join_specs.values()
@@ -521,18 +510,22 @@ class ExecutionMixin(Generic[TModel]):
                 _AggregateFieldsSet if has_aggregates else _LoadedFieldsSet
             )
             model_fields = model_class.model_fields.keys()
-            if legacy:
+            if projected_fields is None:
                 loaded_fields = [
                     fields_set_type(model_fields & row.keys()) for row in rows
                 ]
             else:
-                loaded = model_fields & columns
+                loaded = model_fields & projected_fields
                 loaded_fields = [fields_set_type(loaded) for _ in rows]
 
         if loaded_fields is not None or has_aggregates:
-            models, built_by_id = _validate_db_rows(model_class, rows, owned=True)
+            models, built_by_id = _validate_db_rows(
+                model_class, rows, owned=True, projected_fields=projected_fields
+            )
         else:
-            models = _validate_db_rows(model_class, rows)
+            models = _validate_db_rows(
+                model_class, rows, projected_fields=projected_fields
+            )
             built_by_id = None
         del rows
         if loaded_fields is not None:
@@ -893,7 +886,12 @@ class ExecutionMixin(Generic[TModel]):
                 _filter_prefetch_key(payload, ref, current_model, parent_pk, unique_ids)
                 result = await fetch_result(client, payload)
                 matched_keys = _matched_values(result, label, current_model, parent_pk)
-                children = _hydrate_prefetch_rows(target_model, result, label)
+                rows, fields = _project_prefetch_rows(target_model, result, label)
+                del result
+                children = _validate_db_rows(
+                    target_model, rows, projected_fields=fields
+                )
+                del rows
             else:
                 children = await target_model.objects.filter(
                     **{f"{fk_column}__in": unique_ids}
@@ -1011,18 +1009,23 @@ class ExecutionMixin(Generic[TModel]):
                 result, target_label, target_model, target_pk
             )
             if adapter is None:
-                links = _hydrate_prefetch_rows(
+                rows, fields = _project_prefetch_rows(
                     through_model, result, source_label, target_label
                 )
+                del result
+                links = _validate_db_rows(through_model, rows, projected_fields=fields)
+                del rows
             else:
                 columns = _remap_columns(result.columns, through_model)
                 positions = {name: i for i, name in enumerate(columns)}
-                links = adapter.validate_python(
-                    result.tuples([positions.get(field) for field in link_fields])
-                )
+                values = result.tuples([positions.get(field) for field in link_fields])
+                del result
+                links = adapter.validate_python(values)
+                del values
         elif adapter is not None:
-            rows = await link_query.values_list(*link_fields).all(client=client)
-            links = adapter.validate_python(rows)
+            values = await link_query.values_list(*link_fields).all(client=client)
+            links = adapter.validate_python(values)
+            del values
         else:
             links = await link_query.all(client=client)
 

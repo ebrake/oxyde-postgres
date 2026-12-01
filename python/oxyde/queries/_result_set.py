@@ -8,6 +8,7 @@ from oxyde._msgpack import msgpack
 from oxyde.queries._result_types import _RESULT_KINDS, convert_column, convert_rows
 
 if TYPE_CHECKING:
+    from oxyde.models.base import Model
     from oxyde.queries.base import SupportsExecute
 
 type RelationResult = tuple[list[str], list[dict[str, Any]], list[int | None]]
@@ -150,6 +151,44 @@ def _supports_execute_rows(client: SupportsExecute) -> bool:
         and i_rows <= i_exec
         and getattr(client.execute, "__func__", None) is vars(mro[i_exec])["execute"]
     )
+
+
+def _remap_columns(columns: list[str], model_class: type[Model]) -> list[str]:
+    """Remap db_column names to field names using cached reverse_column_map."""
+    rmap = model_class._db_meta.reverse_column_map
+    if not rmap:
+        return columns
+    return [rmap.get(c, c) for c in columns]
+
+
+def project_rows(
+    result: ResultSet,
+    model: type[Model],
+    columns: list[str],
+    skip: set[int] | None = None,
+    legacy_labels: tuple[str | None, ...] = (),
+) -> tuple[list[dict[str, Any]], set[str] | None]:
+    """Materialize by physical position. Only a native projection guarantees uniform keys."""
+    mapped = _remap_columns(columns, model)
+    project = getattr(result, "project_dicts", None)
+    if callable(project):
+        if not skip:
+            return project(mapped), set(mapped)
+        keys = [None if i in skip else key for i, key in enumerate(mapped)]
+        return project(keys), {key for key in keys if key is not None}
+    if isinstance(result, MsgpackResultSet) and result.legacy_rows is not None:
+        rows = result.legacy_rows
+        if legacy_labels:
+            rows = [
+                {k: v for k, v in row.items() if k not in legacy_labels} for row in rows
+            ]
+        return rows, None
+    if skip:
+        # Keep duplicate physical labels distinct even for a custom result adapter.
+        names = [name for i, name in enumerate(mapped) if i not in skip]
+        values = result.tuples([i for i in range(len(columns)) if i not in skip])
+        return [dict(zip(names, row)) for row in values], None
+    return result.dicts(mapped), None
 
 
 async def fetch_result(client: SupportsExecute, ir: dict[str, Any]) -> ResultSet:

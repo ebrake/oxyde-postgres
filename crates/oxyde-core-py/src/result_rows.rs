@@ -1,8 +1,8 @@
-//! Materialize Rust SELECT results on the calling Python thread.
+//! Materialize Rust query results on the calling Python thread.
 
 use crate::convert::{cell_to_py, CellConverter};
 use oxyde_driver::{Cell, RowSet};
-use pyo3::exceptions::PyIndexError;
+use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
@@ -28,7 +28,30 @@ impl ResultRows {
         keys: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyList>> {
         let keys: Vec<Bound<'py, PyString>> = keys.extract()?;
+        let keys: Vec<_> = keys
+            .into_iter()
+            .take(self.0.columns.len())
+            .enumerate()
+            .collect();
         dict_rows(py, &self.0.rows, &self.0.kinds, &keys)
+    }
+
+    fn project_dicts<'py>(
+        &self,
+        py: Python<'py>,
+        keys: Vec<Option<Bound<'py, PyString>>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        if keys.len() != self.0.columns.len() {
+            return Err(PyValueError::new_err(
+                "projection width must match result columns",
+            ));
+        }
+        let selected: Vec<_> = keys
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, key)| key.map(|key| (i, key)))
+            .collect();
+        dict_rows(py, &self.0.rows, &self.0.kinds, &selected)
     }
 
     fn tuples<'py>(
@@ -83,7 +106,8 @@ impl ResultRows {
         let keys: Vec<_> = relation
             .columns
             .iter()
-            .map(|key| PyString::new(py, key))
+            .enumerate()
+            .map(|(i, key)| (i, PyString::new(py, key)))
             .collect();
         let rows = dict_rows(py, &relation.rows, &relation.kinds, &keys)?;
         Ok(Some((
@@ -117,14 +141,17 @@ fn dict_rows<'py>(
     py: Python<'py>,
     rows: &[Vec<Cell>],
     kinds: &[Option<&str>],
-    keys: &[Bound<'py, PyString>],
+    keys: &[(usize, Bound<'py, PyString>)],
 ) -> PyResult<Bound<'py, PyList>> {
     let output = PyList::empty(py);
     let mut converter = CellConverter::default();
     for row in rows {
         let dict = PyDict::new(py);
-        for ((key, cell), kind) in keys.iter().zip(row).zip(kinds) {
-            dict.set_item(key, cell_to_py(py, &mut converter, cell, kind.is_some())?)?;
+        for (i, key) in keys {
+            dict.set_item(
+                key,
+                cell_to_py(py, &mut converter, &row[*i], kinds[*i].is_some())?,
+            )?;
         }
         output.append(dict)?;
     }

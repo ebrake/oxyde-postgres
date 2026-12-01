@@ -578,25 +578,42 @@ def _database_schemas(model: type[Model]) -> _DatabaseSchemas:
 
 @overload
 def _validate_db_rows(
-    model: type[TModel], rows: list[dict[str, Any]], *, owned: Literal[False] = False
+    model: type[TModel],
+    rows: list[dict[str, Any]],
+    *,
+    projected_fields: set[str] | None = None,
+    owned: Literal[False] = False,
 ) -> list[TModel]: ...
 
 
 @overload
 def _validate_db_rows(
-    model: type[TModel], rows: list[dict[str, Any]], *, owned: Literal[True]
+    model: type[TModel],
+    rows: list[dict[str, Any]],
+    *,
+    projected_fields: set[str] | None = None,
+    owned: Literal[True],
 ) -> tuple[list[TModel], dict[int, Model] | None]: ...
 
 
 def _validate_db_rows(
-    model: type[TModel], rows: list[dict[str, Any]], *, owned: bool = False
+    model: type[TModel],
+    rows: list[dict[str, Any]],
+    *,
+    projected_fields: set[str] | None = None,
+    owned: bool = False,
 ) -> list[TModel] | tuple[list[TModel], dict[int, Model] | None]:
     if not rows:
         return ([], None) if owned else []
     schemas = _database_schemas(model)
     pk = schemas.pk_field
     track_pk = schemas.has_provenance and (
-        pk is None or not all(pk in row for row in rows)
+        pk is None
+        or (
+            pk not in projected_fields
+            if projected_fields is not None
+            else not all(pk in row for row in rows)
+        )
     )
     meta = model._db_meta
     track_persisted = meta.has_composite_key and meta.pk_field is None

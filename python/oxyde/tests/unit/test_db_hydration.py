@@ -1217,3 +1217,27 @@ async def test_bulk_create_matches_only_confirmed_default_keys():
 
     assert first.id == UUID(int=1) and "id" not in first.model_fields_set
     assert second.id == UUID(int=2) and "id" in second.model_fields_set
+
+
+def test_uniform_projection_skips_key_membership_scan():
+    class Projected(Model):
+        id: int | None = Field(default=None, db_pk=True)
+        name: str
+
+        class Meta:
+            is_table = True
+
+    class ProjectedRow(dict):
+        def __contains__(self, key):
+            raise AssertionError("a uniform projection supplies key membership")
+
+    (present,) = _validate_db_rows(
+        Projected, [ProjectedRow(id=None, name="present")], projected_fields={"id", "name"}
+    )
+    assert present.id is None and "id" in present.model_fields_set
+    (missing,) = _validate_db_rows(
+        Projected, [ProjectedRow(name="missing")], projected_fields={"name"}
+    )
+    assert missing.id is None and "id" not in missing.model_fields_set
+    mixed = _validate_db_rows(Projected, [{"name": "a", "id": None}, {"name": "b"}])
+    assert [row.model_fields_set for row in mixed] == [{"id", "name"}, {"name"}]

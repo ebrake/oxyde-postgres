@@ -511,6 +511,14 @@ async def test_raw_result_rows_keep_wire_fallbacks_and_duplicate_keys(db):
     assert rows[0]["offset"].utcoffset() == timedelta(hours=2, seconds=1)
     assert list(rows[0])[2] is list(rows[1])[2]
     assert native.tuples([0, 1, None]) == [(1, 2, None)] * 2
+    project = getattr(native, "project_dicts", None)
+    assert callable(project)
+    keys: list[str | None] = [None] * len(native.columns)
+    keys[0], keys[2] = "renamed", "bc"
+    assert project(keys) == [{"renamed": 1, "bc": rows[0]["bc"]}] * 2
+    assert_typed_equal(project(native.columns), rows)
+    with pytest.raises(ValueError, match="projection width"):
+        project([])
     assert native.column(0) == [1, 1]
     assert native.relation("missing") is None
     with pytest.raises(ValueError, match="requires a SELECT or Raw operation"):
