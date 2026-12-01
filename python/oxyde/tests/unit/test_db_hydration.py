@@ -752,6 +752,40 @@ def test_custom_init_wrap_validator_can_skip_handler(many):
 
 
 @pytest.mark.parametrize("custom_init", [False, True])
+@pytest.mark.parametrize("composite_key", [False, True])
+def test_validate_db_row_reports_ownership(custom_init, composite_key):
+    class Cached(Model):
+        id: int = Field(db_pk=not composite_key)
+        part: str
+
+        class Meta:
+            is_table = True
+            if composite_key:
+                primary_key = ("id", "part")
+
+        if custom_init:
+
+            def __init__(self, **data):
+                super().__init__(**data)
+
+        @model_validator(mode="wrap")
+        @classmethod
+        def find_cached(cls, data, handler):
+            return cached if data["id"] == 1 else handler(data)
+
+    assert Cached._db_meta.pk_field == (None if composite_key else "id")
+    cached = Cached.model_construct(id=1, part="part")
+
+    instance, owned = _validate_db_row(Cached, {"id": 1, "part": "part"}, owned=True)
+    assert instance is cached
+    assert owned is False
+
+    instance, owned = _validate_db_row(Cached, {"id": 2, "part": "part"}, owned=True)
+    assert instance.id == 2
+    assert owned is True
+
+
+@pytest.mark.parametrize("custom_init", [False, True])
 def test_provenance_recorder_handles_non_dict_wrap_input(custom_init):
     class FromAttributes(Model):
         model_config = ConfigDict(from_attributes=True)

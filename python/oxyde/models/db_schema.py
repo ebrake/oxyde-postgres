@@ -730,24 +730,55 @@ def _validate_db_rows(
     return (models, built_by_id) if owned else models
 
 
+@overload
 def _validate_db_row(
-    model: type[TModel], row: dict[str, Any], *, track_private: bool = False
-) -> TModel:
+    model: type[TModel],
+    row: dict[str, Any],
+    *,
+    track_private: bool = False,
+    owned: Literal[False] = False,
+) -> TModel: ...
+
+
+@overload
+def _validate_db_row(
+    model: type[TModel],
+    row: dict[str, Any],
+    *,
+    track_private: bool = False,
+    owned: Literal[True],
+) -> tuple[TModel, bool]: ...
+
+
+def _validate_db_row(
+    model: type[TModel],
+    row: dict[str, Any],
+    *,
+    track_private: bool = False,
+    owned: bool = False,
+) -> TModel | tuple[TModel, bool]:
     if (
         not track_private
         and model._db_meta.has_composite_key
         and model._db_meta.pk_field is None
     ):
+        if owned:
+            (instance,), built_by_id = _validate_db_rows(model, [row], owned=True)
+            return instance, built_by_id is None or id(instance) in built_by_id
         return _validate_db_rows(model, [row])[0]
     schemas = _database_schemas(model)
     pk = schemas.pk_field
     track_pk = schemas.has_provenance and (pk is None or pk not in row)
-    return cast(
+    built: list[Model] | None = [] if owned and schemas.needs_built_recording else None
+    instance = cast(
         TModel,
         schemas.validate(
-            row, many=False, track_pk=track_pk, track_private=track_private
+            row, many=False, track_pk=track_pk, track_private=track_private, built=built
         ),
     )
+    if owned:
+        return instance, built is None or any(model is instance for model in built)
+    return instance
 
 
 def _dump_db_fields(

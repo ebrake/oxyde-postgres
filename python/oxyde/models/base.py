@@ -70,6 +70,7 @@ from collections.abc import Collection, Iterable, Mapping
 from contextvars import ContextVar
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from enum import Enum
 from functools import wraps
 from inspect import Parameter, signature
 from typing import (
@@ -92,6 +93,8 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     GetCoreSchemaHandler,
+    TypeAdapter,
+    ValidationError,
     ValidatorFunctionWrapHandler,
 )
 from pydantic._internal._model_construction import (
@@ -148,6 +151,11 @@ _NATIVE_MODEL_TYPES: dict[str, tuple[type, ...]] = {
     "timedelta": (timedelta,),
 }
 
+_RETURNING_KEY_ADAPTERS = {
+    key_type: TypeAdapter(key_type)
+    for key_type in (UUID, Decimal, datetime, date, time, timedelta)
+}
+
 _AGGREGATE_DESTINATION_KINDS: dict[type, str] = {
     int: "int",
     float: "float",
@@ -172,6 +180,26 @@ def _related_key(related: Model, target_field: str) -> Any:
         if _pk_is_set(value):
             return value
     return None
+
+
+def _persisted_key_matches(key: Any, persisted: Any, column: ColumnMeta) -> bool:
+    if isinstance(key, Enum):
+        key = key.value
+    if key == persisted:
+        return True
+
+    # Mutation results use MessagePack scalar encodings for these SQL types.
+    # Decode only the wire type so application validators cannot mask a change.
+    adapter = _RETURNING_KEY_ADAPTERS.get(type(key))
+    if adapter is None or persisted is None:
+        return False
+    spec = column_type_for_meta(column)
+    if spec is None or type(key) not in _NATIVE_MODEL_TYPES.get(spec["kind"], ()):
+        return False
+    try:
+        return bool(key == adapter.validate_python(persisted))
+    except ValidationError:
+        return False
 
 
 # While set, Model.__setattr__ records (instance, name) for each private
@@ -1232,8 +1260,10 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
         self._reconcile_fk_columns(loaded)
         self._mark_row_persisted()
 
-    def _restore_create_relations(self, source: Model) -> None:
-        """Restore explicitly supplied relations on a newly hydrated insert."""
+    def _restore_create_relations(
+        self, source: Model, persisted: Mapping[str, Any]
+    ) -> None:
+        """Restore supplied relations whose stored and hydrated FK keys agree."""
         meta = type(self)._db_meta
         loaded = self.model_fields_set
         supplied = (source.model_fields_set & meta.virtual_fields) - loaded
@@ -1244,10 +1274,20 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
             link = meta.fk_links.get(name)
             if link is not None:
                 _, column, target_field = link
-                if column not in loaded or not isinstance(value, Model):
+                if (
+                    column not in persisted
+                    or column not in loaded
+                    or not isinstance(value, Model)
+                ):
                     continue
                 key = _related_key(value, target_field)
-                if key is None or key != self.__dict__.get(column):
+                if (
+                    key is None
+                    or key != self.__dict__.get(column)
+                    or not _persisted_key_matches(
+                        key, persisted[column], meta.field_metadata[column]
+                    )
+                ):
                     continue
             self.__dict__[name] = value
             loaded.add(name)

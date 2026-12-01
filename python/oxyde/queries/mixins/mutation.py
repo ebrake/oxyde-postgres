@@ -6,6 +6,7 @@ import warnings
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from copy import deepcopy
 from enum import Enum
 from functools import cache, partial
 from typing import (
@@ -407,10 +408,12 @@ class MutationMixin(Generic[TModel]):
             await instance.pre_save(is_create=True, update_fields=None)
 
         created, _ = await self._insert_instance(
-            instance, using=using, client=client, in_place=in_place
+            instance,
+            using=using,
+            client=client,
+            in_place=in_place,
+            restore_relations=not in_place,
         )
-        if created is not instance:
-            created._restore_create_relations(instance)
 
         if not _skip_hooks:
             await created.post_save(is_create=True, update_fields=None)
@@ -424,6 +427,7 @@ class MutationMixin(Generic[TModel]):
         using: str | None,
         client: SupportsExecute | None,
         in_place: bool,
+        restore_relations: bool = False,
         upsert: bool = False,
         update_fields: set[str] | None = None,
         conflict_select: list[str] | None = None,
@@ -433,11 +437,11 @@ class MutationMixin(Generic[TModel]):
         _prepare_fk_columns(instance, None)
         payload = _dump_insert_data(instance)
         pk_field = self._primary_key_field()
+        meta = self.model_class._db_meta
         conflict_columns = None
         key_fields: set[str] = set()
         if upsert:
             assert pk_field is not None
-            meta = self.model_class._db_meta
             key_fields.add(pk_field)
             if meta.has_composite_key:
                 assert meta.primary_key is not None
@@ -486,11 +490,19 @@ class MutationMixin(Generic[TModel]):
 
         inserted = inserted_alias is None
         hydrated = None
+        owned = False
+        persisted: dict[str, Any] = {}
+        supplied_relations = (
+            instance.model_fields_set & meta.virtual_fields
+            if restore_relations
+            else set()
+        )
         rows = result.get("rows")
         if conflict_select is not None and not rows:
             raise ManagerError("get_or_create_atomic() did not return a row")
         inserted_ids = result.get("inserted_ids", [])
         with _track_private_assignments() as (assigned, snapshots):
+            row_dict = None
             if rows:
                 columns = list(result.get("columns", []))
                 row = list(rows[0])
@@ -500,13 +512,10 @@ class MutationMixin(Generic[TModel]):
                     # column of the same name earlier in the row.
                     inserted = bool(row.pop())
                     columns.pop()
-                rmap = self.model_class._db_meta.reverse_column_map
+                rmap = meta.reverse_column_map
                 row_dict = {
                     rmap.get(col, col): value for col, value in zip(columns, row)
                 }
-                hydrated = _validate_db_row(
-                    self.model_class, row_dict, track_private=in_place
-                )
             elif (
                 inserted_alias is None
                 and pk_field
@@ -515,9 +524,21 @@ class MutationMixin(Generic[TModel]):
             ):
                 # Only the submitted columns and returned key were persisted.
                 row_dict = {**payload, pk_field: inserted_ids[0]}
-                hydrated = _validate_db_row(
-                    self.model_class, row_dict, track_private=in_place
-                )
+            if row_dict is not None:
+                if supplied_relations:
+                    # Take the snapshot before validators can mutate the row.
+                    db_values = row_dict if rows else payload
+                    for name in supplied_relations & meta.fk_links.keys():
+                        _, column, _ = meta.fk_links[name]
+                        if column in db_values:
+                            persisted[column] = deepcopy(db_values[column])
+                    hydrated, owned = _validate_db_row(
+                        self.model_class, row_dict, owned=True
+                    )
+                else:
+                    hydrated = _validate_db_row(
+                        self.model_class, row_dict, track_private=in_place
+                    )
         assigned_private = {name for obj, name in assigned if obj is hydrated}
         if upsert and hydrated is None:
             # No row came back: either the key already exists or a trigger
@@ -536,6 +557,8 @@ class MutationMixin(Generic[TModel]):
                     instance, hydrated, assigned_private | changed_private
                 )
             else:
+                if owned:
+                    hydrated._restore_create_relations(instance, persisted)
                 instance = hydrated
         elif not upsert and not inserted_ids and result.get("affected") == 1:
             instance.model_fields_set.update(payload)

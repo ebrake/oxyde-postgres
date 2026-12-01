@@ -5,7 +5,7 @@ from __future__ import annotations
 from uuid import UUID, uuid4
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, model_validator
 
 from oxyde import Field, Model
 from oxyde.exceptions import FieldError
@@ -53,8 +53,11 @@ class FactoryPost(Model):
         is_table = True
 
 
-def post_row(author_id):
-    return {"columns": ["id", "title", "author_id"], "rows": [[1, "Post", author_id]]}
+def post_row(author_id, *, post_id=1):
+    return {
+        "columns": ["id", "title", "author_id"],
+        "rows": [[post_id, "Post", author_id]],
+    }
 
 
 def factory_author_row(author):
@@ -314,6 +317,92 @@ async def test_create_kwargs_discards_fk_object_when_returned_key_changes():
     assert post.author_id == 10
     assert post.author is None
     assert "author" not in post.model_fields_set
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returning", [True, False], ids=["returning", "ids-only"])
+async def test_create_kwargs_leaves_cached_validator_result_untouched(returning):
+    class CachedPost(Post):
+        class Meta:
+            is_table = True
+
+        @model_validator(mode="wrap")
+        @classmethod
+        def find_cached(cls, data, handler):
+            return cached if data.get("id") == 1 else handler(data)
+
+    cached = CachedPost.model_construct(id=1, title="Post", author_id=9)
+    author = Author(id=9)
+
+    for post_id in (1, 2):
+        result = (
+            post_row(9, post_id=post_id)
+            if returning
+            else {"affected": 1, "inserted_ids": [post_id]}
+        )
+        post = await CachedPost.objects.create(
+            title="Post", author=author, client=StubExecuteClient([result])
+        )
+        if post_id == 1:
+            assert post is cached
+            assert cached.__dict__["author"] is None
+            assert "author" not in cached.model_fields_set
+        else:
+            assert post.id == 2
+            assert post.author is author
+            assert "author" in post.model_fields_set
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returned_key", ["abc", "ABC"])
+async def test_create_kwargs_checks_returned_fk_before_validation(returned_key):
+    class Tenant(Model):
+        code: str = Field(db_pk=True)
+
+        class Meta:
+            is_table = True
+
+    class Account(Model):
+        id: int = Field(db_pk=True)
+        tenant: Tenant | None = Field(default=None, db_column="tenant_id")
+
+        class Meta:
+            is_table = True
+
+        @model_validator(mode="before")
+        @classmethod
+        def normalize_tenant_id(cls, data):
+            if "tenant_id" in data:
+                data["tenant_id"] = data["tenant_id"].lower()
+            return data
+
+    tenant = Tenant(code="abc")
+    result = {"columns": ["id", "tenant_id"], "rows": [[1, returned_key]]}
+
+    account = await Account.objects.create(
+        id=1, tenant=tenant, client=StubExecuteClient([result])
+    )
+
+    assert account.__dict__["tenant_id"] == "abc"
+    if returned_key == "abc":
+        assert account.tenant is tenant
+        assert "tenant" in account.model_fields_set
+    else:
+        assert account.tenant is None
+        assert "tenant" not in account.model_fields_set
+
+
+@pytest.mark.asyncio
+async def test_create_kwargs_preserves_supplied_uuid_fk_from_returning():
+    author = FactoryAuthor(id=uuid4())
+    result = {"columns": ["id", "author_id"], "rows": [[1, str(author.id)]]}
+
+    post = await FactoryPost.objects.create(
+        author=author, client=StubExecuteClient([result])
+    )
+
+    assert post.__dict__["author_id"] == author.id
+    assert post.author is author
 
 
 @pytest.mark.asyncio
