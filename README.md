@@ -1,4 +1,8 @@
-# Oxyde for PostgreSQL
+# **This project has moved and is no longer being maintained**
+
+Development and releases continue in [Sway ORM](https://github.com/ebrake/sway-orm).
+
+## Oxyde for PostgreSQL
 
 Oxyde for PostgreSQL is a PostgreSQL-focused fork of [Oxyde ORM](https://github.com/mr-fatalyst/oxyde): a type-safe, Pydantic-centric asynchronous ORM with a high-performance Rust core designed for clarity, speed, and reliability. It builds on Oxyde's great work and optimizes it for PostgreSQL with bug fixes and PostgreSQL-specific features.
 
