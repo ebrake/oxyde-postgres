@@ -406,14 +406,16 @@ class MutationMixin(Generic[TModel]):
         if not _skip_hooks:
             await instance.pre_save(is_create=True, update_fields=None)
 
-        instance, _ = await self._insert_instance(
+        created, _ = await self._insert_instance(
             instance, using=using, client=client, in_place=in_place
         )
+        if created is not instance:
+            created._restore_create_relations(instance)
 
         if not _skip_hooks:
-            await instance.post_save(is_create=True, update_fields=None)
+            await created.post_save(is_create=True, update_fields=None)
 
-        return instance
+        return created
 
     async def _insert_instance(
         self,

@@ -290,6 +290,60 @@ async def test_save_inserts_assigned_fk(returning):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("returning", [True, False], ids=["returning", "ids-only"])
+async def test_create_kwargs_preserves_supplied_fk(returning):
+    author = Author(id=9)
+    result = post_row(9) if returning else {"affected": 1, "inserted_ids": [1]}
+    stub = StubExecuteClient([result])
+
+    post = await Post.objects.create(title="Post", author=author, client=stub)
+
+    assert stub.calls[0]["values"] == {"title": "Post", "author_id": 9}
+    assert post.id == 1
+    assert post.author_id == 9
+    assert post.author is author
+    assert "author" in post.model_fields_set
+
+
+@pytest.mark.asyncio
+async def test_create_kwargs_discards_fk_object_when_returned_key_changes():
+    stub = StubExecuteClient([post_row(10)])
+
+    post = await Post.objects.create(title="Post", author=Author(id=9), client=stub)
+
+    assert post.author_id == 10
+    assert post.author is None
+    assert "author" not in post.model_fields_set
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supplied", [True, False], ids=["supplied", "omitted"])
+async def test_create_kwargs_records_only_supplied_reverse_relation(supplied):
+    class FactoryGroup(Model):
+        id: int | None = Field(default=None, db_pk=True)
+        name: str
+        authors: list[FactoryAuthor] = Field(db_reverse_fk="group_id")
+
+        class Meta:
+            is_table = True
+
+    author = FactoryAuthor(group_id=1)
+    data = {"authors": [author]} if supplied else {}
+    stub = StubExecuteClient([{"affected": 1, "inserted_ids": [1]}])
+
+    group = await FactoryGroup.objects.create(name="group", client=stub, **data)
+
+    assert stub.calls[0]["values"] == {"name": "group"}
+    assert group.id == 1
+    assert ("authors" in group.model_fields_set) == supplied
+    if supplied:
+        (related,) = group.authors
+        assert related is author
+    else:
+        assert group.authors == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("update_fields", [None, ["author"]])
 async def test_save_updates_assigned_fk(update_fields):
     post = Post(id=1, author_id=8)

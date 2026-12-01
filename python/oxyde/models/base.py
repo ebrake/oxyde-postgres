@@ -1232,6 +1232,26 @@ class Model(BaseModel, metaclass=OxydeModelMeta):
         self._reconcile_fk_columns(loaded)
         self._mark_row_persisted()
 
+    def _restore_create_relations(self, source: Model) -> None:
+        """Restore explicitly supplied relations on a newly hydrated insert."""
+        meta = type(self)._db_meta
+        loaded = self.model_fields_set
+        supplied = (source.model_fields_set & meta.virtual_fields) - loaded
+        for name in supplied:
+            value = source.__dict__.get(name, PydanticUndefined)
+            if value is PydanticUndefined:
+                continue
+            link = meta.fk_links.get(name)
+            if link is not None:
+                _, column, target_field = link
+                if column not in loaded or not isinstance(value, Model):
+                    continue
+                key = _related_key(value, target_field)
+                if key is None or key != self.__dict__.get(column):
+                    continue
+            self.__dict__[name] = value
+            loaded.add(name)
+
     @classmethod
     def _resolve_update_columns(
         cls, names: Collection[str], *, implicit: bool
