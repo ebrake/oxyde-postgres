@@ -10,8 +10,11 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use oxyde_codec::ColumnTypeSpec;
 use sqlx::{
     error::BoxDynError,
-    postgres::{types::Oid, PgHasArrayType, PgRow, PgTypeInfo, PgTypeKind, PgValueRef, Postgres},
-    Column, Decode, Row, Type, TypeInfo,
+    postgres::{
+        types::Oid, PgHasArrayType, PgRow, PgTypeInfo, PgTypeKind, PgValueFormat, PgValueRef,
+        Postgres,
+    },
+    Column, Decode, Row, Type, TypeInfo, ValueRef,
 };
 
 use super::cell::{numeric_cell, ArrayValues, Cell, PgChronoTimeTz, PgNumeric, PgTemporal};
@@ -57,6 +60,14 @@ impl<'r> Decode<'r, Postgres> for PgEnumText {
 
 impl CellEncoder for PgEncoder {
     type Row = PgRow;
+
+    fn binary_key(row: &PgRow, idx: usize) -> Option<&[u8]> {
+        let value = row.try_get_raw(idx).ok()?;
+        if value.is_null() || value.format() != PgValueFormat::Binary {
+            return None;
+        }
+        value.as_bytes().ok().filter(|bytes| bytes.len() <= 16)
+    }
 
     fn result_kind(col: &ColumnMeta) -> Option<&'static str> {
         match (col.result_encoding, col.db_type.as_str()) {
@@ -1376,6 +1387,7 @@ mod tests {
                    1250000::bigint AS related_duration FROM generate_series(1, 2)";
         let relations = [RelationInfo {
             prefix: "related".into(),
+            parent_index: None,
             pk_index: 0,
             field_names: vec!["id".into(), "duration".into()],
             column_types: vec![None, Some(Spec::Timedelta)],

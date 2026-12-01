@@ -160,7 +160,7 @@ pub use execute::query::{
 // Result cells and encoders
 pub use convert::encoder::{
     write_array_len, write_json_value, write_map_len, write_rmpv_value, write_str, write_u64,
-    RelationInfo, RelationRows, ResultEncoding, ResultOptions, RowSet,
+    RelationInfo, RelationReferences, RelationRows, ResultEncoding, ResultOptions, RowSet,
 };
 
 pub use convert::{ArrayItem, ArrayValues, Cell, PgNumeric, PgTemporal};

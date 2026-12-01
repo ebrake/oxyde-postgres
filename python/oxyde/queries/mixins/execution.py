@@ -18,16 +18,21 @@ from oxyde._msgpack import msgpack
 from oxyde.core import ir
 from oxyde.core.wrapper import _prefetch_distinct, _prefetch_many, _prefetch_reverse
 from oxyde.exceptions import FieldLookupError, MultipleObjectsReturned, NotFoundError
-from oxyde.models.db_schema import _validate_db_row, _validate_db_rows
+from oxyde.models.db_schema import (
+    _database_schemas,
+    _validate_db_row,
+    _validate_db_rows,
+)
 from oxyde.models.metadata import ColumnMeta, ForeignKeyInfo
 from oxyde.models.registry import registered_tables
 from oxyde.models.utils import _AggregateFieldsSet, _LoadedFieldsSet, _unwrap_optional
 from oxyde.queries._result_set import (
+    JoinRelationResult,
     MsgpackResultSet,
-    RelationResult,
     ResultSet,
     _remap_columns,
     _supports_execute_rows,
+    fetch_join_relation,
     fetch_result,
     project_rows,
 )
@@ -46,6 +51,13 @@ if TYPE_CHECKING:
 
 
 TModel = TypeVar("TModel", bound="Model")
+
+
+def _can_attach_compact_join(model: type[Model]) -> bool:
+    return (
+        model.__getattribute__ is object.__getattribute__
+        and not _database_schemas(model).needs_built_recording
+    )
 
 
 def _prefetch_key(
@@ -462,8 +474,13 @@ class ExecutionMixin(Generic[TModel]):
                 )
             return result.tuples(indices)
 
-        rows = result.dicts(columns)
-        _merge_relation_columns(rows, result, prefixes)
+        joined_dicts = getattr(result, "joined_dicts", None) if prefixes else None
+        rows: list[dict[str, Any]]
+        if callable(joined_dicts):
+            rows = joined_dicts(columns)
+        else:
+            rows = result.dicts(columns)
+            _merge_relation_columns(rows, result, prefixes)
         if not list_mode or not rows:
             return rows
         fields = self._selected_fields or list(rows[0])
@@ -496,8 +513,11 @@ class ExecutionMixin(Generic[TModel]):
             client, self._build_ir(for_models=True, result_kinds=True)
         )
         rows, projected_fields = project_rows(result, model_class, result.columns)
+        row_count = len(rows)
         relations = {
-            spec.result_prefix: result.relation(spec.result_prefix)
+            spec.result_prefix: fetch_join_relation(
+                result, spec.result_prefix, spec.parent_path
+            )
             for spec in join_specs.values()
         }
         del result
@@ -542,7 +562,14 @@ class ExecutionMixin(Generic[TModel]):
                     )
 
         if relations:
-            self._hydrate_from_dedup(models, relations, list(join_specs.values()))
+            self._hydrate_from_dedup(
+                models,
+                relations,
+                list(join_specs.values()),
+                compact=(
+                    len(models) == row_count and _can_attach_compact_join(model_class)
+                ),
+            )
         del relations
         if self._prefetch_paths:
             await self._run_prefetch(models, client)
@@ -757,20 +784,47 @@ class ExecutionMixin(Generic[TModel]):
     def _hydrate_from_dedup(
         self,
         models: Sequence[Model],
-        relations: Mapping[str, RelationResult | None],
+        relations: Mapping[str, JoinRelationResult | None],
         join_specs: Sequence[_JoinDescriptor],
+        *,
+        compact: bool,
     ) -> None:
         """Hydrate each unique joined row once, then attach it by index."""
         if not models or not join_specs:
             return
 
+        instances_by_path: dict[str, list[Model]] = {}
         # Parents must be attached before children.
         for spec in sorted(join_specs, key=lambda spec: spec.path.count("__")):
             relation = relations[spec.result_prefix]
             if relation is None:
                 continue
-            _, rows, refs = relation
+            columns, rows, refs = relation[:3]
+            if compact and rows:
+                # Validation can change links that earlier joins attached.
+                # Resolve this join and its descendants from the returned roots.
+                compact = _database_schemas(
+                    spec.target_model
+                ).can_validate_plain_join_row(columns)
             instances = [_validate_db_row(spec.target_model, row) for row in rows]
+            instances_by_path[spec.path] = instances
+            if len(relation) == 4:
+                parents = instances_by_path.get(spec.parent_path or "")
+                if compact and parents is not None:
+                    for joined_parent, ref in zip(parents, refs, strict=True):
+                        joined_parent.__dict__[spec.attr_name] = (
+                            instances[ref] if ref is not None else None
+                        )
+                        joined_parent.__pydantic_fields_set__.add(spec.attr_name)
+                    compact = _can_attach_compact_join(spec.target_model)
+                    continue
+                refs = relation[3].by_root()
+            if spec.parent_path is not None or not _can_attach_compact_join(
+                spec.target_model
+            ):
+                # Row-by-row attachment can replace an earlier target on the
+                # same parent. Descendants must follow the attached objects.
+                compact = False
             for model, ref in zip(models, refs):
                 parent = self._resolve_join_parent(model, spec.parent_path)
                 if parent is None:

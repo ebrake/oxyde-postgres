@@ -9,6 +9,7 @@ import pytest
 from oxyde import F, Count, Max, Min, Q, Sum, atomic
 from oxyde.db.registry import get_connection
 from oxyde.queries.expressions import Lower
+from oxyde.queries.mixins import execution
 
 from .conftest import (
     AliasedEvent,
@@ -221,11 +222,23 @@ class TestPr8ReviewRegressions:
         ] == [("x", "Acme"), ("y", "Acme"), ("x", "Bolt")]
 
     @pytest.mark.asyncio
-    async def test_nested_join_hydrates_each_level(self, db):
+    async def test_nested_join_hydrates_each_level(self, db, monkeypatch):
+        project = execution.fetch_join_relation
+        compact_counts = []
+
+        def capture(result, prefix, parent_prefix):
+            relation = project(result, prefix, parent_prefix)
+            if relation is not None and len(relation) == 4:
+                compact_counts.append(len(relation[2]))
+            return relation
+
+        monkeypatch.setattr(execution, "fetch_join_relation", capture)
         comments = await (
             Comment.objects.join("post__author").order_by("id").all(using=db.name)
         )
 
+        assert compact_counts == [2]
+        assert comments[0].post is comments[1].post
         assert [
             (comment.post.title, comment.post.author.name) for comment in comments
         ] == [

@@ -3,7 +3,10 @@
 //! Writes decoded cells to MessagePack one at a time. Backend-specific
 //! decoding and the columnar result layout are kept separate.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use oxyde_codec::ColumnTypeSpec;
 use sqlx::{Column, Database, Row};
@@ -80,6 +83,11 @@ pub trait CellEncoder {
 
     /// Decode one cell and report any conversion kind discovered from its value.
     fn decode_cell(row: &Self::Row, idx: usize, col: &ColumnMeta) -> (Cell, Option<&'static str>);
+
+    /// Borrow a short binary key for comparing values in the same column.
+    fn binary_key(_row: &Self::Row, _idx: usize) -> Option<&[u8]> {
+        None
+    }
 }
 
 // ── msgpack write helpers ──────────────────────────────────────────────
@@ -250,6 +258,8 @@ use futures::StreamExt;
 pub struct RelationInfo {
     /// Column prefix in result set, e.g. "author"
     pub prefix: String,
+    /// Position of the parent relation, when projected before this relation.
+    pub parent_index: Option<usize>,
     /// Position of the relation's primary key among its columns.
     pub pk_index: usize,
     /// Model field names in projection order.
@@ -569,7 +579,147 @@ pub struct RelationRows {
     pub columns: Vec<String>,
     pub kinds: Vec<Option<&'static str>>,
     pub rows: Vec<Vec<Cell>>,
-    pub refs: Vec<Option<u32>>,
+    pub refs: Arc<RelationReferences>,
+}
+
+/// References indexed by root row, or by this relation's parent index.
+#[derive(Default)]
+pub struct RelationReferences {
+    indices: Vec<Option<u32>>,
+    parent: Option<(String, Arc<Self>)>,
+}
+
+impl RelationReferences {
+    /// The stored indices and the parent prefix when indexed by parent.
+    #[must_use]
+    pub fn indexed(&self) -> (&[Option<u32>], Option<&str>) {
+        (
+            &self.indices,
+            self.parent.as_ref().map(|(prefix, _)| prefix.as_str()),
+        )
+    }
+
+    #[must_use]
+    pub fn by_parent(&self, prefix: &str) -> Option<&[Option<u32>]> {
+        self.parent
+            .as_ref()
+            .filter(|(parent, _)| parent == prefix)
+            .map(|_| self.indices.as_slice())
+    }
+
+    pub fn by_root(&self, root_count: usize) -> impl ExactSizeIterator<Item = Option<u32>> + '_ {
+        (0..root_count).map(|row| self.reference(row))
+    }
+
+    fn reference(&self, root: usize) -> Option<u32> {
+        match &self.parent {
+            Some((_, parent)) => parent
+                .reference(root)
+                .and_then(|i| self.indices[i as usize]),
+            None => self.indices[root],
+        }
+    }
+}
+
+struct CollectReferences {
+    indices: Vec<Option<u32>>,
+    parent: Option<usize>,
+}
+
+impl CollectReferences {
+    fn push(
+        &mut self,
+        reference: Option<u32>,
+        earlier: &[Self],
+        row_refs: &[Option<u32>],
+        previous_rows: usize,
+    ) {
+        if let Some(parent) = self.parent {
+            match row_refs[parent].map(|index| index as usize) {
+                Some(index) if index == self.indices.len() => {
+                    self.indices.push(reference);
+                    return;
+                }
+                Some(index) if self.indices.get(index) == Some(&reference) => return,
+                None if reference.is_none() => return,
+                _ => {}
+            }
+            // A non-unique target may match different rows for the same parent.
+            // Recover each earlier row's reference before switching layouts.
+            self.indices = (0..previous_rows)
+                .map(|root| self.reference(earlier, root))
+                .collect();
+            self.parent = None;
+        }
+        self.indices.push(reference);
+    }
+
+    fn reference(&self, earlier: &[Self], root: usize) -> Option<u32> {
+        match self.parent {
+            Some(parent) => earlier[parent]
+                .reference(earlier, root)
+                .and_then(|i| self.indices[i as usize]),
+            None => self.indices[root],
+        }
+    }
+}
+
+#[derive(Default)]
+struct RelationKeys {
+    indices: HashMap<Vec<u8>, u32>,
+    encoded: Vec<u8>,
+    last_binary: Option<(arrayvec::ArrayVec<u8, 16>, Option<u32>)>,
+}
+
+impl RelationKeys {
+    fn lookup<E: CellEncoder>(
+        &mut self,
+        row: &E::Row,
+        layout: &RelationLayout<'_>,
+        rows: &mut Vec<Vec<Cell>>,
+    ) -> Option<u32> {
+        let pk_position = layout.start + layout.pk_index;
+        let binary = E::binary_key(row, pk_position);
+        if let (Some(key), Some((previous, reference))) = (binary, &self.last_binary) {
+            if key == previous.as_slice() {
+                return *reference;
+            }
+        }
+
+        let (pk, _) = E::decode_cell(row, pk_position, &layout.columns[layout.pk_index]);
+        let reference = self.lookup_decoded::<E>(pk, row, layout, rows);
+        if let Some(key) = binary.and_then(|key| arrayvec::ArrayVec::try_from(key).ok()) {
+            self.last_binary = Some((key, reference));
+        }
+        reference
+    }
+
+    fn lookup_decoded<E: CellEncoder>(
+        &mut self,
+        pk: Cell,
+        row: &E::Row,
+        layout: &RelationLayout<'_>,
+        rows: &mut Vec<Vec<Cell>>,
+    ) -> Option<u32> {
+        if matches!(pk, Cell::Null) {
+            return None;
+        }
+        self.encoded.clear();
+        write_cell(&mut self.encoded, &pk);
+        if self.encoded.as_slice() == [0xc0] {
+            return None;
+        }
+        if let Some(&reference) = self.indices.get(self.encoded.as_slice()) {
+            return Some(reference);
+        }
+        let reference = rows.len() as u32;
+        let mut cells = Vec::with_capacity(layout.columns.len());
+        cells.extend(layout.other_cells::<E>(row));
+        cells.insert(layout.pk_index, pk);
+        rows.push(cells);
+        self.indices.insert(self.encoded.clone(), reference);
+        Some(reference)
+    }
 }
 
 pub(crate) async fn collect_rows<E, S>(
@@ -597,11 +747,23 @@ where
             columns: relation.field_names.to_vec(),
             kinds: relation.columns.iter().map(result_kind).collect(),
             rows: Vec::new(),
-            refs: Vec::new(),
+            refs: Arc::default(),
         })
         .collect();
-    let mut keys: Vec<HashMap<Vec<u8>, u32>> =
-        layout.relations.iter().map(|_| HashMap::new()).collect();
+    let mut references: Vec<_> = relations
+        .iter()
+        .enumerate()
+        .map(|(index, relation)| CollectReferences {
+            indices: Vec::new(),
+            parent: relation.parent_index.filter(|parent| *parent < index),
+        })
+        .collect();
+    let mut row_refs = vec![None; relations.len()];
+    let mut keys: Vec<_> = layout
+        .relations
+        .iter()
+        .map(|_| RelationKeys::default())
+        .collect();
     let mut rows = Vec::new();
     let mut next = Some(first);
     while let Some(row) = next {
@@ -621,24 +783,29 @@ where
                 .collect(),
         );
 
-        for ((relation, output), keys) in layout
+        for (index, ((relation, output), keys)) in layout
             .relations
             .iter()
             .zip(&mut result_relations)
             .zip(&mut keys)
+            .enumerate()
         {
-            let reference = relation.primary_key::<E>(&row).map(|(pk, bytes)| {
-                *keys.entry(bytes).or_insert_with(|| {
-                    let index = output.rows.len() as u32;
-                    let mut cells: Vec<_> = relation.other_cells::<E>(&row).collect();
-                    cells.insert(relation.pk_index, pk);
-                    output.rows.push(cells);
-                    index
-                })
-            });
-            output.refs.push(reference);
+            let reference = keys.lookup::<E>(&row, relation, &mut output.rows);
+            let (earlier, current) = references.split_at_mut(index);
+            current[0].push(reference, earlier, &row_refs, rows.len() - 1);
+            row_refs[index] = reference;
         }
         next = stream.next().await.transpose()?;
+    }
+    for (index, reference) in references.into_iter().enumerate() {
+        let parent = reference.parent.map(|parent| {
+            let parent = &result_relations[parent];
+            (parent.prefix.clone(), Arc::clone(&parent.refs))
+        });
+        result_relations[index].refs = Arc::new(RelationReferences {
+            indices: reference.indices,
+            parent,
+        });
     }
     Ok(RowSet {
         columns: layout.columns.into_iter().map(|col| col.name).collect(),
@@ -721,6 +888,34 @@ mod tests {
     use rust_decimal::Decimal;
     use std::borrow::Cow;
     use uuid::Uuid;
+
+    #[test]
+    fn conflicting_nested_refs_expand_previous_rows_through_compact_parent() {
+        let earlier = [
+            CollectReferences {
+                indices: vec![Some(0), Some(0), None, Some(1), Some(0)],
+                parent: None,
+            },
+            CollectReferences {
+                indices: vec![Some(0), Some(1)],
+                parent: Some(0),
+            },
+        ];
+        let mut refs = CollectReferences {
+            indices: Vec::new(),
+            parent: Some(1),
+        };
+        refs.push(Some(0), &earlier, &[Some(0), Some(0)], 0);
+        refs.push(Some(0), &earlier, &[Some(0), Some(0)], 1);
+        refs.push(None, &earlier, &[None, None], 2);
+        refs.push(None, &earlier, &[Some(1), Some(1)], 3);
+        assert_eq!(refs.indices, [Some(0), None]);
+        assert_eq!(refs.parent, Some(1));
+
+        refs.push(Some(1), &earlier, &[Some(0), Some(0)], 4);
+        assert_eq!(refs.indices, [Some(0), Some(0), None, None, Some(1)]);
+        assert_eq!(refs.parent, None);
+    }
 
     #[test]
     fn temporal_wire_formats_match_chrono_strftime() {

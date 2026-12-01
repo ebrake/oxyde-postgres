@@ -165,6 +165,52 @@ def _is_provenance_wrap(node: Schema) -> bool:
     )
 
 
+def _plain_join_default(schema: Schema) -> bool:
+    if "default_factory" in schema:
+        return schema["default_factory"] is list
+    return type(schema.get("default")) in (type(None), bool, int, float, str, bytes)
+
+
+def _plain_join_field(schema: Schema) -> bool:
+    # Native rows supply ordinary wire values. Unknown schemas may invoke
+    # Python during coercion, even without a field_validator decorator.
+    match schema["type"]:
+        case "default":
+            return (
+                schema.get("on_error") != "default" or _plain_join_default(schema)
+            ) and _plain_join_field(schema["schema"])
+        case "nullable":
+            return _plain_join_field(schema["schema"])
+        case "json" | "list" | "set" | "frozenset":
+            child = schema.get("schema" if schema["type"] == "json" else "items_schema")
+            return child is None or _plain_join_field(child)
+        case "dict":
+            return all(
+                (child := schema.get(key)) is None or _plain_join_field(child)
+                for key in ("keys_schema", "values_schema")
+            )
+        case "tuple":
+            return all(_plain_join_field(item) for item in schema["items_schema"])
+        case (
+            "any"
+            | "none"
+            | "bool"
+            | "int"
+            | "float"
+            | "str"
+            | "bytes"
+            | "decimal"
+            | "date"
+            | "datetime"
+            | "time"
+            | "timedelta"
+            | "uuid"
+        ):
+            return True
+        case _:
+            return False
+
+
 class _DatabaseSchemas:
     def __init__(self, model: type[Model], canonical: Schema) -> None:
         self.canonical = canonical
@@ -218,6 +264,53 @@ class _DatabaseSchemas:
             )
             for node in self.nodes
         )
+
+    def can_validate_plain_join_row(self, columns: list[str]) -> bool:
+        """Whether validating these columns can skip re-resolving attached parents."""
+        model = self.model
+        if (
+            self.needs_built_recording
+            or model.__getattribute__ is not object.__getattribute__
+            or model.__pydantic_custom_init__
+            or model.__pydantic_post_init__
+            or model.__private_attributes__
+            or (model._db_meta.has_composite_key and model._db_meta.pk_field is None)
+        ):
+            return False
+        validate_default = False
+        for node in self.nodes:
+            if node["type"] == "model":
+                if node.get("custom_init") or node.get("post_init") not in (
+                    None,
+                    "_capture_pk_before_post_init",
+                ):
+                    return False
+                validate_default = node.get("config", {}).get("validate_default", False)
+            elif node["type"] not in (
+                "definitions",
+                "model-fields",
+            ) and not _is_provenance_wrap(node):
+                return False
+
+        model_fields = self.nodes[-1]
+        if model_fields["type"] != "model-fields":
+            return False
+        supplied = set(columns)
+        for name, field in model_fields["fields"].items():
+            schema = field["schema"]
+            if name in supplied:
+                if not _plain_join_field(schema):
+                    return False
+            else:
+                # Omitted relationship fields normally default to None or an
+                # empty list. An arbitrary factory or default can call Python.
+                if schema["type"] != "default" or not _plain_join_default(schema):
+                    return False
+                if schema.get(
+                    "validate_default", validate_default
+                ) and not _plain_join_field(schema):
+                    return False
+        return True
 
     def _prepare_initializer_aliases(self, fields: dict[str, Schema]) -> None:
         for name, field in fields.items():

@@ -14,6 +14,26 @@ if TYPE_CHECKING:
 type RelationResult = tuple[list[str], list[dict[str, Any]], list[int | None]]
 
 
+class _JoinRefs(Protocol):
+    def by_root(self) -> list[int | None]: ...
+
+
+type JoinRelationResult = (
+    RelationResult | tuple[list[str], list[dict[str, Any]], list[int | None], _JoinRefs]
+)
+
+
+def fetch_join_relation(
+    result: ResultSet, prefix: str, parent_prefix: str | None
+) -> JoinRelationResult | None:
+    nested_relation = getattr(result, "nested_relation", None)
+    if parent_prefix is not None and callable(nested_relation):
+        compact: JoinRelationResult | None = nested_relation(prefix, parent_prefix)
+        if compact is not None:
+            return compact
+    return result.relation(prefix)
+
+
 class ResultSet(Protocol):
     @property
     def columns(self) -> list[str]: ...
